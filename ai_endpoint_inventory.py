@@ -67,7 +67,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 SCHEMA_VERSION = "2.2"
 HOME_ME = os.path.expanduser("~")
 
@@ -422,13 +422,346 @@ def parse_toml(text: str) -> Optional[Any]:
         return None
 
 
+_YAML_TRUE = ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")
+_YAML_FALSE = ("false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF")
+_YAML_ESC = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
+_YAML_INT_RE = re.compile(r"^[-+]?[0-9]+$")
+_YAML_FLOAT_RE = re.compile(r"^[-+]?([0-9]+\.[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$")
+_YAML_BLOCK_RE = re.compile(r"^[|>][+-]?[0-9]?$")
+_HEX = "0123456789abcdefABCDEF"
+
+
+def _yaml_strip_comment(line: str) -> str:
+    """Tirnak disindaki ' #...' yorumunu atar."""
+    q = ""
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if q:
+            if q == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                if q == "'" and i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                q = ""
+        elif ch in "\"'" and (i == 0 or line[i - 1] in " \t[{,:"):
+            q = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _yaml_unquote_double(s: str) -> str:
+    out: List[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nx = s[i + 1]
+            if nx == "u" and i + 6 <= n and all(c in _HEX for c in s[i + 2:i + 6]):
+                out.append(chr(int(s[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            if nx == "x" and i + 4 <= n and all(c in _HEX for c in s[i + 2:i + 4]):
+                out.append(chr(int(s[i + 2:i + 4], 16)))
+                i += 4
+                continue
+            out.append(_YAML_ESC.get(nx, nx))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _yaml_flow(t: str) -> Any:
+    """Tek satirlik akis koleksiyonu: [a, "b", {k: v}] / {a: 1, b: [x]}. Hata durumunda ValueError."""
+    n = len(t)
+    pos = [0]
+
+    def ws():
+        while pos[0] < n and t[pos[0]] in " \t":
+            pos[0] += 1
+
+    def token(stops: str) -> Any:
+        ws()
+        if pos[0] < n and t[pos[0]] in "\"'":
+            q = t[pos[0]]
+            i = pos[0] + 1
+            while i < n:
+                if q == '"' and t[i] == "\\":
+                    i += 2
+                    continue
+                if t[i] == q:
+                    if q == "'" and i + 1 < n and t[i + 1] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+            if i >= n:
+                raise ValueError("tirnak kapanmadi")
+            raw = t[pos[0]:i + 1]
+            pos[0] = i + 1
+            return _yaml_scalar(raw)
+        i = pos[0]
+        while i < n and t[i] not in stops:
+            i += 1
+        raw = t[pos[0]:i]
+        pos[0] = i
+        return _yaml_scalar(raw)
+
+    def value(stops: str, depth: int) -> Any:
+        ws()
+        if pos[0] >= n or depth > 40:
+            raise ValueError("beklenmeyen son")
+        c = t[pos[0]]
+        if c == "[":
+            pos[0] += 1
+            out: List[Any] = []
+            while True:
+                ws()
+                if pos[0] >= n:
+                    raise ValueError("] yok")
+                if t[pos[0]] == "]":
+                    pos[0] += 1
+                    return out
+                out.append(value(",]", depth + 1))
+                ws()
+                if pos[0] < n and t[pos[0]] == ",":
+                    pos[0] += 1
+                elif pos[0] < n and t[pos[0]] == "]":
+                    pos[0] += 1
+                    return out
+                else:
+                    raise ValueError(", ya da ] bekleniyordu")
+        if c == "{":
+            pos[0] += 1
+            d: Dict[str, Any] = {}
+            while True:
+                ws()
+                if pos[0] >= n:
+                    raise ValueError("} yok")
+                if t[pos[0]] == "}":
+                    pos[0] += 1
+                    return d
+                k = token(":,}")
+                ws()
+                v: Any = None
+                if pos[0] < n and t[pos[0]] == ":":
+                    pos[0] += 1
+                    ws()
+                    if pos[0] < n and t[pos[0]] not in ",}":
+                        v = value(",}", depth + 1)
+                d[str(k)] = v
+                ws()
+                if pos[0] < n and t[pos[0]] == ",":
+                    pos[0] += 1
+                elif pos[0] < n and t[pos[0]] == "}":
+                    pos[0] += 1
+                    return d
+                else:
+                    raise ValueError(", ya da } bekleniyordu")
+        return token(stops)
+
+    v = value("", 0)
+    ws()
+    if pos[0] != n:
+        raise ValueError("satir sonunda fazlalik")
+    return v
+
+
+def _yaml_scalar(t: str) -> Any:
+    t = t.strip()
+    if t == "" or t in ("~", "null", "Null", "NULL"):
+        return None
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        return _yaml_unquote_double(t[1:-1])
+    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+        return t[1:-1].replace("''", "'")
+    if t[0] in "[{":
+        try:
+            return _yaml_flow(t)
+        except ValueError:
+            return t
+    if t in _YAML_TRUE:
+        return True
+    if t in _YAML_FALSE:
+        return False
+    if _YAML_INT_RE.match(t) and len(t) <= 18:
+        return int(t)
+    if _YAML_FLOAT_RE.match(t):
+        try:
+            return float(t)
+        except ValueError:
+            return t
+    return t
+
+
+def _yaml_split_key(t: str) -> Optional[Tuple[str, str]]:
+    """'anahtar: deger' -> (anahtar, deger); esleme satiri degilse None. deger bos olabilir."""
+    if not t or t[0] in "[{&*!|>%@`#":
+        return None
+    n = len(t)
+    if t[0] in "\"'":
+        q = t[0]
+        i = 1
+        while i < n:
+            if q == '"' and t[i] == "\\":
+                i += 2
+                continue
+            if t[i] == q:
+                if q == "'" and i + 1 < n and t[i + 1] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        if i >= n:
+            return None
+        rest = t[i + 1:].lstrip(" \t")
+        if not rest.startswith(":") or (len(rest) > 1 and rest[1] not in " \t"):
+            return None
+        return str(_yaml_scalar(t[:i + 1])), rest[1:].strip()
+    i = 0
+    while True:
+        j = t.find(":", i)
+        if j < 0:
+            return None
+        if j == n - 1 or t[j + 1] in " \t":
+            break
+        i = j + 1
+    key = t[:j].strip()
+    if not key:
+        return None
+    return key, t[j + 1:].strip()
+
+
+def _parse_yaml_min(text: str) -> Any:
+    """PyYAML yokken kullanilan sade YAML okuyucu (konfig dosyalari icin alt kume): blok esleme / dizi, satir ici akis
+    koleksiyonlari, tirnakli ve duz skalerler, yorumlar, '|' ve '>' blok metinleri. Anchor/alias, etiket, cok satirli akis
+    koleksiyonu ve cok satirli duz skaler desteklenmez. Ayni mantik PowerShell betiginde de vardir (ParseYamlMin)."""
+    L: List[List[Any]] = []
+    for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        lead = ln[:len(ln) - len(ln.lstrip(" \t"))]
+        if "\t" in lead:
+            ln = lead.replace("\t", "  ") + ln[len(lead):]
+        s = _yaml_strip_comment(ln)
+        st = s.strip()
+        if not st or st in ("---", "...") or st.startswith("%"):
+            continue
+        L.append([len(s) - len(s.lstrip(" ")), st])
+    n = len(L)
+    if n == 0:
+        return None
+
+    def is_seq(t: str) -> bool:
+        return t == "-" or t.startswith("- ")
+
+    def skip_deeper(pos: int, ind: int) -> int:
+        while pos < n and L[pos][0] > ind:
+            pos += 1
+        return pos
+
+    def block_scalar(pos: int, ind: int) -> Tuple[Any, int]:
+        parts = []
+        while pos < n and L[pos][0] > ind:
+            parts.append(L[pos][1])
+            pos += 1
+        return "\n".join(parts), pos
+
+    def node(pos: int, depth: int) -> Tuple[Any, int]:
+        if depth > 60:
+            raise ValueError("YAML cok derin")
+        ind, t = L[pos][0], L[pos][1]
+        if is_seq(t):
+            return seq(pos, ind, depth)
+        if _yaml_split_key(t) is not None:
+            return mapping(pos, ind, depth)
+        return _yaml_scalar(t), skip_deeper(pos + 1, ind)
+
+    def seq(pos: int, ind: int, depth: int) -> Tuple[Any, int]:
+        out: List[Any] = []
+        while pos < n and L[pos][0] == ind and is_seq(L[pos][1]):
+            t = L[pos][1]
+            rest = t[1:].lstrip(" ")
+            v: Any = None
+            if rest == "":
+                if pos + 1 < n and L[pos + 1][0] > ind:
+                    v, pos = node(pos + 1, depth + 1)
+                else:
+                    pos += 1
+            elif _YAML_BLOCK_RE.match(rest):
+                v, pos = block_scalar(pos + 1, ind)
+            elif is_seq(rest) or _yaml_split_key(rest) is not None:
+                # satir ici yapi ("- name: x"): icerigin basladigi sutun girinti kabul edilip ayni satir yeniden okunur
+                L[pos] = [ind + (len(t) - len(rest)), rest]
+                v, pos = node(pos, depth + 1)
+            else:
+                v, pos = _yaml_scalar(rest), pos + 1
+            pos = skip_deeper(pos, ind)
+            out.append(v)
+        return out, pos
+
+    def mapping(pos: int, ind: int, depth: int) -> Tuple[Any, int]:
+        out: Dict[str, Any] = {}
+        while pos < n and L[pos][0] == ind:
+            t = L[pos][1]
+            if is_seq(t):
+                break
+            kv = _yaml_split_key(t)
+            if kv is None:
+                pos += 1  # anlasilmayan satir atlanir
+                continue
+            key, rest = kv
+            v: Any = None
+            if rest == "":
+                if pos + 1 < n and L[pos + 1][0] > ind:
+                    v, pos = node(pos + 1, depth + 1)
+                elif pos + 1 < n and L[pos + 1][0] == ind and is_seq(L[pos + 1][1]):
+                    v, pos = seq(pos + 1, ind, depth + 1)
+                else:
+                    pos += 1
+            elif _YAML_BLOCK_RE.match(rest):
+                v, pos = block_scalar(pos + 1, ind)
+            else:
+                v, pos = _yaml_scalar(rest), pos + 1
+            pos = skip_deeper(pos, ind)
+            out[key] = v
+        return out, pos
+
+    return node(0, 0)[0]
+
+
+def _yaml_has_content(text: str) -> bool:
+    for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        st = ln.strip()
+        if st and not st.startswith("#") and st not in ("---", "..."):
+            return True
+    return False
+
+
 def parse_yaml_naive(text: str) -> Optional[Any]:
-    """PyYAML varsa kullan, yoksa None (dosya 'bulundu' olarak raporlanir)."""
+    """PyYAML varsa onu, yoksa (ya da hata verirse) sade okuyucuyu kullanir. Ikisi de basarisizsa None."""
+    if text is None:
+        return None
     try:
         import yaml  # type: ignore
-        return yaml.safe_load(text)
+        data = yaml.safe_load(text)
+        if data is not None:
+            return data
+    except Exception:
+        pass
+    try:
+        return _parse_yaml_min(text)
     except Exception:
         return None
+
+
+# icacls ciktisinda herkese acik gruplar (Ingilizce ve Turkce Windows adlari) ve okuma iceren haklar
+WIN_WORLD_ACE_RE = re.compile(r"(?i)^(Everyone|Herkes|(BUILTIN\\)?(Users|Kullan\w+)|(NT AUTHORITY\\)?Authenticated Users)\s*:")
+WIN_READ_RIGHT_RE = re.compile(r"\((F|M|RX|R|GR|GA)[,)]")
 
 
 def file_perms(path: str) -> Dict[str, Any]:
@@ -451,8 +784,15 @@ def file_perms(path: str) -> Dict[str, Any]:
             # icacls ile basit kontrol
             try:
                 out = subprocess.run(["icacls", path], capture_output=True, text=True, timeout=5).stdout
-                info["acl"] = [l.strip() for l in out.splitlines() if l.strip() and not l.startswith("Successfully")]
-                info["world_readable"] = bool(re.search(r"(Everyone|Users|Authenticated Users|BUILTIN\\Users)", out))
+                aces = []
+                for l in out.splitlines():
+                    l = l.strip()
+                    if l.lower().startswith(path.lower()):
+                        l = l[len(path):].strip()  # ilk satir dosya yoluyla baslar ("C:\\Users\\..." icindeki Users hesap adi degildir)
+                    if l and not l.startswith("Successfully"):
+                        aces.append(l)
+                info["acl"] = aces
+                info["world_readable"] = any(WIN_WORLD_ACE_RE.match(a) and "(DENY)" not in a and WIN_READ_RIGHT_RE.search(a) for a in aces)
             except Exception:
                 pass
     except Exception as e:
@@ -501,7 +841,7 @@ def known_config_locations(home: str) -> List[Tuple[str, str, str]]:
             ("Amazon Q", os.path.join(home, ".aws", "amazonq", "mcp.json"), "json"),
             ("Goose", os.path.join(appdata, "Block", "goose", "config", "config.yaml"), "yaml"),
             ("Warp", os.path.join(localapp, "warp", "Warp", "data", "mcp.json"), "json"),
-            ("JetBrains (AI Assistant)", os.path.join(appdata, "JetBrains", "*", "options", "mcp*.xml"), "raw"),
+            ("JetBrains (AI Assistant)", os.path.join(appdata, "JetBrains", "*", "options", "*mcp*.xml"), "raw"),
             ("Claude Code (global)", os.path.join(home, ".claude.json"), "claude-code"),
             ("Claude Code (settings)", os.path.join(home, ".claude", "settings.json"), "json"),
             ("Claude Code (settings local)", os.path.join(home, ".claude", "settings.local.json"), "json"),
@@ -530,7 +870,7 @@ def known_config_locations(home: str) -> List[Tuple[str, str, str]]:
                 ("Zed", os.path.join(home, ".config", "zed", "settings.json"), "zed"),
                 ("Goose", os.path.join(home, ".config", "goose", "config.yaml"), "yaml"),
                 ("Warp", os.path.join(home, ".warp", "mcp.json"), "json"),
-                ("JetBrains (AI Assistant)", os.path.join(app_support, "JetBrains", "*", "options", "mcp*.xml"), "raw"),
+                ("JetBrains (AI Assistant)", os.path.join(app_support, "JetBrains", "*", "options", "*mcp*.xml"), "raw"),
                 ("5ire", os.path.join(app_support, "5ire", "mcp.json"), "json"),
                 ("ChatGPT Desktop", os.path.join(app_support, "com.openai.chat", "*mcp*"), "raw"),
                 ("Raycast", os.path.join(app_support, "com.raycast.macos", "*mcp*"), "raw"),
@@ -551,7 +891,7 @@ def known_config_locations(home: str) -> List[Tuple[str, str, str]]:
                 ("Zed", os.path.join(cfg, "zed", "settings.json"), "zed"),
                 ("Goose", os.path.join(cfg, "goose", "config.yaml"), "yaml"),
                 ("Warp", os.path.join(home, ".warp", "mcp.json"), "json"),
-                ("JetBrains (AI Assistant)", os.path.join(cfg, "JetBrains", "*", "options", "mcp*.xml"), "raw"),
+                ("JetBrains (AI Assistant)", os.path.join(cfg, "JetBrains", "*", "options", "*mcp*.xml"), "raw"),
                 ("5ire", os.path.join(cfg, "5ire", "mcp.json"), "json"),
             ]
         # Unix ortak
@@ -681,6 +1021,19 @@ def extract_servers_from_dict(data: Any, client: str, source: str, fmt: str) -> 
                 continue
             else:
                 add_map(v)
+        # Goose: extensions.<ad> = {type: stdio|sse|streamable_http|builtin, cmd, args, envs, uri, enabled}
+        ext = data.get("extensions")
+        if fmt == "yaml" and isinstance(ext, dict):
+            for n, r in ext.items():
+                if not isinstance(r, dict) or not (r.get("cmd") or r.get("uri") or r.get("command") or r.get("url")):
+                    continue  # builtin / platform uzantilari MCP sunucusu degildir
+                r2 = dict(r)
+                r2.setdefault("command", r.get("cmd"))
+                r2.setdefault("url", r.get("uri"))
+                r2.setdefault("env", r.get("envs"))
+                s = normalize_server(n, r2, client, source, "user")
+                if s:
+                    servers.append(s)
         # Continue: experimental.modelContextProtocolServers
         exp = data.get("experimental")
         if isinstance(exp, dict):
@@ -714,32 +1067,173 @@ def extract_servers_from_dict(data: Any, client: str, source: str, fmt: str) -> 
     return servers
 
 
+MCP_STD_KEYS = ("mcpServers", "mcp_servers", "servers", "mcp", "context_servers", "mcpServerConfigs")
+# Alt girdilerinde "command" bulunabilen ama MCP sunucusu olmayan ust anahtarlar (LSP, formatter, hook, komut tanimlari...)
+MCP_NOT_SERVER_KEYS = ("lsp", "formatter", "formatters", "hooks", "hook", "command", "commands", "agent", "agents", "mode", "modes", "provider", "providers",
+                       "tasks", "launch", "languages", "language_servers", "profiles", "extensions", "plugins", "tools", "keybinds", "experimental", "projects")
+MCP_TRANSPORT_WORDS = ("local", "remote", "stdio", "sse", "http", "streamable-http", "streamablehttp", "streamable_http")
+XML_SERVER_HINT_RE = re.compile(r"(?i)\b(programPath|command|serverUrl|mcpServers?)\b")
+
+
+def mcp_like_entry(v: Any) -> bool:
+    """Bir sozluk MCP sunucu tanimina benziyor mu: command (metin/dizi) ya da tasima turu/headers ile birlikte http(s) url."""
+    if not isinstance(v, dict) or "extensions" in v:
+        return False
+    c = v.get("command")
+    if isinstance(c, str) and c.strip():
+        return True
+    if isinstance(c, list) and c and all(isinstance(x, str) for x in c):
+        return True
+    for k in ("url", "serverUrl", "httpUrl"):
+        u = v.get(k)
+        if isinstance(u, str) and re.match(r"(?i)^https?://", u):
+            t = v.get("type") or v.get("transport") or v.get("transportType")
+            if (isinstance(t, str) and t.lower() in MCP_TRANSPORT_WORDS) or isinstance(v.get("headers"), dict):
+                return True
+    return False
+
+
+def find_ambiguous_mcp_keys(data: Any) -> List[Dict[str, Any]]:
+    """Standart MCP anahtarlari disinda kalan ama MCP sunucu tanimina benzeyen girdiler iceren ust anahtarlar
+    (ornek: "mcp" yerine baska bir ada tasinmis blok). Bu girdiler sunucu olarak sayilmaz; yalnizca isaretlenir."""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(data, dict):
+        return out
+    for k, v in data.items():
+        ks = str(k)
+        if ks in MCP_STD_KEYS or ks.lower() in MCP_NOT_SERVER_KEYS:
+            continue
+        n = 0
+        if isinstance(v, dict):
+            n = len([x for x in v.values() if mcp_like_entry(x)])
+            if n == 0:
+                for sk in ("servers", "mcpServers", "mcp_servers"):
+                    sv = v.get(sk)
+                    if isinstance(sv, dict):
+                        n += len([x for x in sv.values() if mcp_like_entry(x)])
+                    elif isinstance(sv, list):
+                        n += len([x for x in sv if mcp_like_entry(x)])
+        elif isinstance(v, list):
+            n = len([x for x in v if mcp_like_entry(x) and (x.get("name") or x.get("id"))])
+        if n:
+            out.append({"key": ks, "entries": n})
+    return out
+
+
+def extract_servers_from_xml(text: str, client: str, source: str) -> Tuple[bool, List[Dict[str, Any]]]:
+    """JetBrains tarzi XML: bir elemanin dogrudan <option name=".." value=".."/> cocuklarindan sunucu cikarir.
+    (xml_gecerli, sunucular) dondurur. DTD / ENTITY iceren belgeler okunmaz."""
+    if re.search(r"(?i)<!(DOCTYPE|ENTITY)", text):
+        return False, []
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(text.lstrip("\ufeff \t\r\n"))
+    except Exception:
+        return False, []
+    servers: List[Dict[str, Any]] = []
+    for el in root.iter():
+        opts: Dict[str, str] = {}
+        env: Dict[str, str] = {}
+        arg_list: List[str] = []
+        for ch in list(el):
+            if ch.tag != "option" or ch.get("name") is None:
+                continue
+            nm = str(ch.get("name"))
+            if ch.get("value") is not None:
+                opts[nm] = str(ch.get("value"))
+            elif nm.lower() in ("env", "envs", "environment", "environmentvariables"):
+                for e in ch.iter("entry"):
+                    if e.get("key") is not None:
+                        env[str(e.get("key"))] = str(e.get("value") or "")
+            elif nm.lower() in ("args", "arguments"):
+                arg_list = [str(o.get("value")) for o in ch.iter("option") if o is not ch and o.get("value") is not None]
+        cmd = opts.get("programPath") or opts.get("command") or opts.get("executable")
+        url = opts.get("url") or opts.get("serverUrl")
+        if not cmd and not url:
+            continue
+        raw: Dict[str, Any] = {}
+        if cmd:
+            raw["command"] = cmd
+        a = opts.get("arguments") or opts.get("args") or arg_list
+        if a:
+            raw["args"] = a
+        if url:
+            raw["url"] = url
+        if env:
+            raw["env"] = env
+        if opts.get("workingDirectory"):
+            raw["cwd"] = opts.get("workingDirectory")
+        if str(opts.get("enabled", "")).lower() == "false":
+            raw["enabled"] = False
+        sv = normalize_server(opts.get("name") or "unnamed", raw, client, source, "user")
+        if sv:
+            servers.append(sv)
+    return True, servers
+
+
 def parse_config_file(path: str, client: str, fmt: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Dosyayi parse et; (servers, file_record) dondur."""
+    """Dosyayi parse et; (servers, file_record) dondur.
+    file_record.parse_status: parsed | ambiguous (standart disi anahtarda MCP benzeri tanim) | unparsed (yapisal olarak okunamadi)."""
     rec: Dict[str, Any] = {"path": path, "client": client, "format": fmt, "parsed": False}
     rec.update(file_perms(path))
     text = safe_read(path)
     if text is None:
         rec["error"] = "okunamadi"
+        rec["parse_status"] = "unparsed"
+        rec["servers_found"] = 0
         return [], rec
     rec["sha256"] = file_sha256(path)
 
     data = None
-    if fmt in ("json", "vscode", "vscode-settings", "claude-code", "opencode", "continue", "zed", "mcpb"):
+    servers: List[Dict[str, Any]] = []
+    ambiguous: List[Dict[str, Any]] = []
+    head = text.lstrip("\ufeff \t\r\n")[:1]
+    eff = fmt
+    if fmt == "raw":
+        # Bicimi bilinmeyen dosya: icerige gore JSON ya da XML olarak denenir
+        eff = "json" if head in ("{", "[") else "xml" if head == "<" else "raw"
+    if head == "" or (eff == "yaml" and not _yaml_has_content(text)):
+        # bos dosya: okunacak tanim yok; "okunamadi" sayilmaz
+        rec["parsed"] = True
+        rec["parse_status"] = "parsed"
+        rec["servers_found"] = 0
+        rec["note"] = "bos dosya"
+        rec["raw_text_findings"] = []
+        return [], rec
+    if eff in ("json", "vscode", "vscode-settings", "claude-code", "opencode", "continue", "zed", "mcpb"):
         data = parse_json_lenient(text)
-    elif fmt == "codex":
+    elif eff == "codex":
         data = parse_toml(text)
-    elif fmt == "yaml":
+    elif eff == "yaml":
         data = parse_yaml_naive(text)
         if data is None:
-            rec["note"] = "PyYAML yok veya parse edilemedi; ham metin secret taramasi yapildi"
-    elif fmt == "raw":
+            rec["note"] = "YAML ayristirilamadi; ham metin secret taramasi yapildi"
+    elif eff == "xml":
+        ok, servers = extract_servers_from_xml(text, client, path)
+        rec["parsed"] = ok
+        if ok and not servers and XML_SERVER_HINT_RE.search(text):
+            ambiguous = [{"key": "(xml)", "entries": len(XML_SERVER_HINT_RE.findall(text))}]
+        if not ok:
+            rec["note"] = "XML ayristirilamadi; ham metin secret taramasi yapildi"
+    else:
         rec["note"] = "Yapisal parse yok; ham metin secret taramasi yapildi"
 
-    servers: List[Dict[str, Any]] = []
+    if data is not None and not isinstance(data, (dict, list)):
+        data = None  # ust duzeyi sozluk/dizi olmayan icerik konfig degildir -> okunamadi
     if data is not None:
         rec["parsed"] = True
-        servers = extract_servers_from_dict(data, client, path, fmt)
+        servers = extract_servers_from_dict(data, client, path, eff)
+        if eff != "mcpb":
+            ambiguous = find_ambiguous_mcp_keys(data)
+
+    rec["servers_found"] = len(servers)
+    if not rec["parsed"]:
+        rec["parse_status"] = "unparsed"
+    elif ambiguous:
+        rec["parse_status"] = "ambiguous"
+        rec["ambiguous_keys"] = ambiguous
+    else:
+        rec["parse_status"] = "parsed"
 
     # Ham metin ustunde de secret tara (parse edilemese bile yakala)
     rec["raw_text_findings"] = scan_text_for_secrets(text, context=path)
@@ -1033,6 +1527,10 @@ PROC_KEYWORDS = re.compile(
 )
 
 
+# Istemci uygulamalari (claude-desktop, cline...) degil, MCP sunucusu gibi gorunen komut satirlari
+MCP_SERVER_PROC_RE = re.compile(r"(?i)(\bmcp\b|mcp[-_]server|modelcontextprotocol|server-filesystem|server-github|fastmcp|supergateway)")
+
+
 def list_processes() -> List[Dict[str, Any]]:
     procs: List[Dict[str, Any]] = []
     try:
@@ -1088,6 +1586,7 @@ def find_mcp_processes(all_procs: List[Dict[str, Any]], servers: List[Dict[str, 
         if PROC_KEYWORDS.search(cmd) or matched_cfg:
             h = dict(p)
             h["matched_config_servers"] = matched_cfg
+            h["server_like"] = bool(matched_cfg or MCP_SERVER_PROC_RE.search(cmd))
             h["cmdline"] = redact_cmdline(cmd)[:500]  # uzun komut satirlari rapora tasinmaz
             h["secret_findings"] = scan_text_for_secrets(cmd)
             # Komut satirinda --token vb.
@@ -1571,15 +2070,22 @@ def mcp_run(args: argparse.Namespace) -> Dict[str, Any]:
         sanitize_server(s)
     report["servers"] = servers
 
-    # Ozet
+    # Ozet (her sayi rapordaki kayitlardan yeniden hesaplanabilir)
     by_level: Dict[str, int] = {}
     for s in servers:
-        by_level[s["assessment"]["level"]] = by_level.get(s["assessment"]["level"], 0) + 1
+        lv = str((s.get("assessment") or {}).get("level") or "unknown")
+        by_level[lv] = by_level.get(lv, 0) + 1
+    secret_files = {s.get("source_file") for s in servers if any(f.get("severity") == "high" for f in s.get("secret_findings") or [])}
+    for c in report["config_files"]:
+        c["has_secrets"] = bool(c.get("raw_text_findings")) or c.get("path") in secret_files
     total_secrets = sum(len([f for f in s["secret_findings"] if f.get("severity") == "high"]) for s in servers)
     raw_secrets = sum(len(c.get("raw_text_findings", [])) for c in report["config_files"])
     report["summary"] = {
         "config_files": len(report["config_files"]),
+        "config_files_unparsed": len([c for c in report["config_files"] if c.get("parse_status") == "unparsed"]),
+        "config_files_ambiguous": len([c for c in report["config_files"] if c.get("parse_status") == "ambiguous"]),
         "servers_total": len(servers),
+        "servers_unique": len({server_identity(s) for s in servers}),
         "servers_enabled": len([s for s in servers if not s.get("disabled")]),
         "servers_by_transport": _count(servers, "transport"),
         "servers_by_client": _count(servers, "client"),
@@ -1588,11 +2094,22 @@ def mcp_run(args: argparse.Namespace) -> Dict[str, Any]:
         "raw_text_secret_hits": raw_secrets,
         "remote_servers": len([s for s in servers if s.get("url") and not LOCAL_HOST_RE.match(str(s["url"]))]),
         "mcp_processes_running": len(report["processes"]),
+        "mcp_server_like_processes": len([p for p in report["processes"] if p.get("server_like")]),
         "mcp_ports": len([p for p in report["listening_ports"] if "error" not in p]),
         "world_readable_configs": len([c for c in report["config_files"] if c.get("world_readable")]),
+        "world_readable_configs_with_secrets": len([c for c in report["config_files"] if c.get("world_readable") and c.get("has_secrets")]),
         "duration_sec": round(time.time() - t0, 2),
     }
     return report
+
+
+def server_identity(s: Dict[str, Any]) -> str:
+    """Ayni sunucunun farkli konfig dosyalarindaki kopyalarini tek saymak icin kimlik: ad + (url ya da komut + argumanlar).
+    Rapora yazilan (maskelenmis) degerlerden hesaplanir; rapordan yeniden uretilebilir."""
+    tgt = str(s.get("url") or "").strip()
+    if not tgt:
+        tgt = " ".join([str(s.get("command") or "")] + [str(a) for a in (s.get("args") or [])]).strip()
+    return "%s|%s" % (str(s.get("name")).strip().lower(), tgt)
 
 
 def _count(items: List[Dict[str, Any]], key: str) -> Dict[str, int]:
@@ -1653,6 +2170,13 @@ CATALOG: Dict[str, Dict[str, str]] = {
     "RULES_SUSPICIOUS_CONTENT": dict(sev="high", title="Kural dosyasinda supheli talimat / encode edilmis icerik / indir-calistir",
                                      asi="ASI01", llm="LLM01", atlas="AML.T0051", fix="Icerigi inceleyin; dis URL ve komut iceren kurallari kaldirin."),
     "RULES_PRESENT": dict(sev="info", title="Agent kural/talimat dosyasi mevcut", asi="ASI06", llm="LLM01", atlas="AML.T0051", fix="Bilgi amacli."),
+    # --- mcp konfig ---
+    "MCP_CONFIG_AMBIGUOUS": dict(sev="medium", title="MCP konfiginde standart disi anahtar altinda sunucu benzeri tanim var (sayilmadi)",
+                                 asi="ASI04", llm="LLM03", atlas="AML.T0010", fix="Tanimlari istemcinin bekledigi anahtara tasiyin ya da kaldirin; bu girdiler risk degerlendirmesine girmez."),
+    "MCP_CONFIG_UNPARSED": dict(sev="low", title="MCP konfig dosyasi yapisal olarak okunamadi (sunucular sayilamadi)",
+                                asi="ASI04", llm="LLM03", atlas="AML.T0010", fix="Dosyayi elle inceleyin; bicim bozuksa duzeltin. Yalnizca ham metin credential taramasi yapildi."),
+    "MCP_PROCESS_NO_CONFIG": dict(sev="medium", title="MCP prosesi calisiyor ama konfiglerden hic sunucu tanimi cikarilamadi",
+                                  asi="ASI04", llm="LLM03", atlas="AML.T0010", fix="Proseslerin hangi istemci ve konfigden basladigini belirleyin; konfig dosyasinin konumunu ve anahtarlarini kontrol edin."),
     # --- credentials ---
     "CRED_FILE_WORLD_READABLE": dict(sev="high", title="Agent token/credential dosyasi diger kullanicilarca okunabilir",
                                      asi="ASI03", llm="LLM02", atlas="AML.T0057", fix="Dosya iznini 600 yapin; kullanici disi erisimi kaldirin."),
@@ -1826,6 +2350,8 @@ def read_sqlite_items(db: str, key_like: str, value_re: re.Pattern, limit: int =
                 out.append({"key": k, "snippet": v[s:m.end() + 40].replace("\n", " ")})
                 if len(out) >= limit:
                     break
+            if len(out) >= limit:
+                break
         con.close()
     except Exception:
         pass
@@ -3116,8 +3642,11 @@ def pii_scan_path(path: str, max_bytes: int, counts: Dict[str, int], samples: Di
         pii_scan_text(txt, os.path.basename(fp), counts, samples)
 
 
-def collect_data(user_homes: List[Tuple[str, str]], pii: bool, pii_max_mb: int, F: Findings, quiet: bool) -> Dict[str, Any]:
+def collect_data(user_homes: List[Tuple[str, str]], pii: bool, pii_max_mb: int, F: Findings, quiet: bool, oc_active: bool = False) -> Dict[str, Any]:
+    """oc_active: opencode bolumu de calisacaksa OpenCode veri dizini PII icin burada taranmaz; o bolum ayni dosyalari
+    (ve opencode.db'yi) tarar. Boylece ayni icerik iki kez sayilmaz ve iki ayri PII bulgusu uretilmez."""
     out: Dict[str, Any] = {"locations": [], "pii": None}
+    oc_data = [os.path.normcase(os.path.normpath(oc_dirs(h)["data"])) + os.sep for _, h in user_homes] if oc_active else []
     storage = APP_STORAGE_MAC if IS_MAC else APP_STORAGE_WIN if IS_WIN else APP_STORAGE_LINUX
     for user, h in user_homes:
         for name, rel, exts in TRANSCRIPT_DIRS + [(n, r, None) for n, r in storage]:
@@ -3137,6 +3666,9 @@ def collect_data(user_homes: List[Tuple[str, str]], pii: bool, pii_max_mb: int, 
         for rec in out["locations"]:
             if rec["name"] in ("Recall", "Claude Code file history", "Continue index", "Cursor state", "Windsurf state", "Claude Desktop local storage"):
                 continue  # binary/buyuk
+            if oc_data and (os.path.normcase(os.path.normpath(rec["path"])) + os.sep).startswith(tuple(oc_data)):
+                rec["pii_scanned_by"] = "opencode"
+                continue
             c0 = dict(counts)
             pii_scan_path(rec["path"], 20 * 1024 * 1024, counts, samples, budget)
             delta = {k: counts.get(k, 0) - c0.get(k, 0) for k in counts if counts.get(k, 0) - c0.get(k, 0) > 0}
@@ -4537,7 +5069,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     section("credentials", collect_credentials, user_homes, args.scan_projects, args.depth, F, quiet)
     section("runtimes", collect_runtimes, user_homes, args.probe, not args.no_models_scan, F, quiet)
     section("os", collect_os, F, quiet)
-    section("data", collect_data, user_homes, args.pii_scan, args.pii_max_mb, F, quiet)
+    section("data", collect_data, user_homes, args.pii_scan, args.pii_max_mb, F, quiet, "opencode" in sections)
     if "mcp" in sections:
         log("[*] mcp...", quiet)
         mcp_args = argparse.Namespace(quiet=True, all_users=args.all_users, scan_projects=args.scan_projects, depth=args.depth, probe_ports=args.probe, all_ports=False,
@@ -4547,6 +5079,19 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             report["sections"]["mcp"] = {k: mcp_rep[k] for k in ("config_files", "servers", "processes", "listening_ports", "summary")}
             for s in mcp_rep["servers"]:
                 F.add_mcp(s)
+            for c in mcp_rep["config_files"]:
+                comp_c = "mcp-config:%s" % c.get("client")
+                if c.get("parse_status") == "ambiguous":
+                    F.add("MCP_CONFIG_AMBIGUOUS", "%s: %s" % (c.get("client"), ", ".join("%s (%d girdi)" % (a["key"], a["entries"]) for a in c.get("ambiguous_keys") or [])),
+                          c.get("user", ""), c.get("path", ""), comp_c)
+                elif c.get("parse_status") == "unparsed":
+                    F.add("MCP_CONFIG_UNPARSED", "%s: bicim=%s %s" % (c.get("client"), c.get("format"), c.get("error") or c.get("note") or ""), c.get("user", ""), c.get("path", ""), comp_c)
+                if c.get("world_readable") and c.get("has_secrets") and not IS_WIN:
+                    F.add("CRED_FILE_WORLD_READABLE", "MCP konfig (gomulu credential) mode=%s" % c.get("mode"), c.get("user", ""), c.get("path", ""), comp_c)
+            sl = [p for p in mcp_rep["processes"] if p.get("server_like")]
+            if sl and not mcp_rep["servers"]:
+                F.add("MCP_PROCESS_NO_CONFIG", "%d proses, 0 sunucu tanimi (%d konfig dosyasi): %s" % (len(sl), len(mcp_rep["config_files"]),
+                      "; ".join(str(p.get("cmdline") or "")[:90] for p in sl[:4])), "", "", "mcp")
             log("    mcp: %d sunucu, risk=%s" % (mcp_rep["summary"]["servers_total"], mcp_rep["summary"]["servers_by_risk"]), quiet)
         except Exception as e:
             report["sections"]["mcp"] = {"error": str(e)}
@@ -4577,6 +5122,16 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         if f["severity"] != "info":
             comp[f["owasp_agentic"]] += 1
     sec = report["sections"]
+    # PII sayaclari: data bolumu + opencode bolumu (kaynaklar ortusmez; bkz. collect_data oc_active). Tarama yapilmadiysa None.
+    pii_total: Optional[Dict[str, int]] = None
+    pii_sources = [(sec.get("data") or {}).get("pii")] + [(u.get("data") or {}).get("pii") for u in ((sec.get("opencode") or {}).get("users") or []) if isinstance(u, dict)]
+    for src in pii_sources:
+        if isinstance(src, dict) and isinstance(src.get("counts"), dict):
+            pii_total = pii_total if pii_total is not None else {}
+            for k, v in src["counts"].items():
+                if isinstance(v, int):
+                    pii_total[k] = pii_total.get(k, 0) + v
+    mcp_sum = (sec.get("mcp") or {}).get("summary") or {}
     report["summary"] = {
         "posture_score": ps_["score"], "grade": ps_["grade"], "findings_by_severity": ps_["by_severity"], "findings_total": len(F.items),
         "findings_by_owasp_agentic": comp,
@@ -4584,10 +5139,13 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         "ai_tools_installed": len((sec.get("tools") or {}).get("cli", [])) + len((sec.get("tools") or {}).get("desktop_apps", [])) + len((sec.get("tools") or {}).get("ide_extensions", [])),
         "browser_ai_extensions": len((sec.get("browser") or {}).get("extensions", [])) + len((sec.get("browser") or {}).get("firefox_addons", [])),
         "agents_configured": len((sec.get("agents") or {}).get("agents", [])),
-        "mcp_servers": ((sec.get("mcp") or {}).get("summary") or {}).get("servers_total", 0),
+        "mcp_servers": mcp_sum.get("servers_total", 0),
+        "mcp_servers_unique": mcp_sum.get("servers_unique", 0),
+        "mcp_configs_unparsed": mcp_sum.get("config_files_unparsed", 0),
+        "mcp_configs_ambiguous": mcp_sum.get("config_files_ambiguous", 0),
         "local_runtimes": len((sec.get("runtimes") or {}).get("runtimes", [])),
         "transcript_locations": len((sec.get("data") or {}).get("locations", [])),
-        "pii_counts": ((sec.get("data") or {}).get("pii") or {}).get("counts"),
+        "pii_counts": pii_total,
         "opencode": (sec.get("opencode") or {}).get("summary") if (sec.get("opencode") or {}).get("present") else None,
         "skills": (sec.get("skills") or {}).get("summary") or None,
         "duration_sec": round(time.time() - t0, 1),
@@ -4639,6 +5197,11 @@ def write_outputs(report: Dict[str, Any], out_dir: str, cef: bool) -> List[str]:
             w.writerow([report["host"]["hostname"], "local-runtime", r.get("name"), r.get("version"), r.get("user", ""), r.get("path") or r.get("binary") or "", json.dumps({k: v for k, v in r.items() if k in ("models", "env", "ports", "image", "model_stats")}, default=str)[:400]])
         for s in (sec.get("mcp") or {}).get("servers", []):
             w.writerow([report["host"]["hostname"], "mcp-server", s["name"], "", s.get("user"), s["source_file"], "%s %s risk=%s" % (s["client"], s.get("url") or s.get("command"), s["assessment"]["level"])])
+        for c in (sec.get("mcp") or {}).get("config_files", []):
+            if c.get("parse_status") in ("unparsed", "ambiguous"):
+                w.writerow([report["host"]["hostname"], "mcp-config", c.get("client"), "", c.get("user"), c.get("path"), "durum=%s bicim=%s sunucu=%s%s" % (
+                    "parse_edilemedi" if c["parse_status"] == "unparsed" else "belirsiz", c.get("format"), c.get("servers_found"),
+                    (" anahtar=" + ",".join(str(a.get("key")) for a in c.get("ambiguous_keys") or [])) if c.get("ambiguous_keys") else "")])
         ocs = sec.get("opencode") or {}
         hn = report["host"]["hostname"]
         for i in ocs.get("installs", []):
