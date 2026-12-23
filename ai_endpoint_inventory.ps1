@@ -4,7 +4,7 @@
   ai_endpoint_inventory.ps1 - Endpoint uzerindeki yapay zeka araclari / agent posture / credential / veri yerlesimi envanteri (Windows).
 
 .DESCRIPTION
-  ai_endpoint_inventory.py (v2.2.1) betiginin PowerShell karsiligidir. Ayni bulgu kimliklerini, ayni alanlari ve ayni
+  ai_endpoint_inventory.py (v2.2.2) betiginin PowerShell karsiligidir. Ayni bulgu kimliklerini, ayni alanlari ve ayni
   cikti dosyalarini uretir:
     ai_inventory_<host>_<tarih>.json            tam rapor (sema 2.2)
     ai_inventory_<host>_<tarih>_findings.csv    bulgu basina bir satir (; ayracli)
@@ -16,13 +16,16 @@
   Cikis kodu: 0 temiz, 1 orta, 2 yuksek, 3 kritik bulgu.
 
   Python surumunden bilinen farklar:
-    * sqlite dosyalari (opencode.db, state.vscdb) surucu olmadigi icin ham metin olarak taranir; tablo/satir sayisi verilmez,
-      oturum sayisi veritabanindaki 'ses_' kimliklerinden tahmin edilir, state.vscdb isabetlerinde anahtar adi '(ham tarama)' olur.
+    * sqlite dosyalari (opencode.db, state.vscdb) surucu yerine betik ici salt-okunur sayfa okuyucusuyla okunur: tablo/satir
+      sayilari ve state.vscdb anahtar adlari Python ile ayni anlamdadir. opencode.db icerigi (paylasim baglantisi, dizin, PII)
+      yine ham metin olarak taranir. Sayfa okuyucu dosyayi okuyamazsa eski ham taramaya donulur (db.scan = 'raw',
+      db.sessions_estimated = true; state.vscdb isabetlerinde anahtar adi '(ham tarama)').
     * Dosya izinleri ACL uzerinden, dilden bagimsiz SID'lerle degerlendirilir (Everyone / Authenticated Users / Users);
       'mode' alani Windows'ta bos kalir, credential dosyasi bu gruplara aciksa CRED_FILE_WORLD_READABLE uretilir.
     * Zamanlanmis gorevler Get-ScheduledTask ile okunur (schtasks ciktisi dile bagli oldugu icin).
     * host.python bos, host.powershell dolu gelir. Betik ici beklenmeyen hata olursa rapora diagnostics.script_errors eklenir
-      ve ayrintilar ai_inventory_<host>_<tarih>_errors.log dosyasina yazilir.
+      ve ayrintilar ai_inventory_<host>_<tarih>_errors.log dosyasina yazilir. "Arac kurulu mu" sorgularinin bulunamadi sonuclari
+      bu dosyaya yazilmaz; -DebugLog verilirse butun hata kayitlari ayrica _debug.log dosyasina dokulur.
   Betik FullLanguage dil modu gerektirir (AppLocker / WDAC ile ConstrainedLanguage zorlanan cihazlarda imzalanmalidir).
 
 .EXAMPLE
@@ -63,7 +66,8 @@ param(
     [string]$PostToken = '',
     [switch]$NoFiles,
     [switch]$JsonStdout,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$DebugLog
 )
 
 Set-StrictMode -Off
@@ -74,7 +78,7 @@ $ProgressPreference = 'SilentlyContinue'
 [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 [System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::InvariantCulture
 
-$script:VERSION = '2.2.1'
+$script:VERSION = '2.2.2'
 $script:SCHEMA = '2.2'
 $script:IsWin = ($env:OS -eq 'Windows_NT')
 $script:IsCore = ($PSVersionTable.PSEdition -eq 'Core')
@@ -103,6 +107,9 @@ $CATALOG['AGENT_AUTONOMOUS_PRESENT'] = @{ sev='high'; title='Otonom / mesajlasma
 $CATALOG['RULES_HIDDEN_UNICODE'] = @{ sev='critical'; title='Kural dosyasinda gizli unicode (zero-width / bidi) - rules-file backdoor'; asi='ASI01'; llm='LLM01'; atlas='AML.T0051'; fix='Dosyayi temizleyin; kaynagini (repo/commit) inceleyin; pre-commit unicode kontrolu ekleyin.' }
 $CATALOG['RULES_SUSPICIOUS_CONTENT'] = @{ sev='high'; title='Kural dosyasinda supheli talimat / encode edilmis icerik / indir-calistir'; asi='ASI01'; llm='LLM01'; atlas='AML.T0051'; fix='Icerigi inceleyin; dis URL ve komut iceren kurallari kaldirin.' }
 $CATALOG['RULES_PRESENT'] = @{ sev='info'; title='Agent kural/talimat dosyasi mevcut'; asi='ASI06'; llm='LLM01'; atlas='AML.T0051'; fix='Bilgi amacli.' }
+$CATALOG['MCP_CONFIG_AMBIGUOUS'] = @{ sev='medium'; title='MCP konfiginde standart disi anahtar altinda sunucu benzeri tanim var (sayilmadi)'; asi='ASI04'; llm='LLM03'; atlas='AML.T0010'; fix='Tanimlari istemcinin bekledigi anahtara tasiyin ya da kaldirin; bu girdiler risk degerlendirmesine girmez.' }
+$CATALOG['MCP_CONFIG_UNPARSED'] = @{ sev='low'; title='MCP konfig dosyasi yapisal olarak okunamadi (sunucular sayilamadi)'; asi='ASI04'; llm='LLM03'; atlas='AML.T0010'; fix='Dosyayi elle inceleyin; bicim bozuksa duzeltin. Yalnizca ham metin credential taramasi yapildi.' }
+$CATALOG['MCP_PROCESS_NO_CONFIG'] = @{ sev='medium'; title='MCP prosesi calisiyor ama konfiglerden hic sunucu tanimi cikarilamadi'; asi='ASI04'; llm='LLM03'; atlas='AML.T0010'; fix='Proseslerin hangi istemci ve konfigden basladigini belirleyin; konfig dosyasinin konumunu ve anahtarlarini kontrol edin.' }
 $CATALOG['CRED_FILE_WORLD_READABLE'] = @{ sev='high'; title='Agent token/credential dosyasi diger kullanicilarca okunabilir'; asi='ASI03'; llm='LLM02'; atlas='AML.T0057'; fix='Dosya iznini 600 yapin; kullanici disi erisimi kaldirin.' }
 $CATALOG['CRED_IN_SHELL_RC'] = @{ sev='high'; title='Shell profilinde duz metin AI API anahtari'; asi='ASI03'; llm='LLM02'; atlas='AML.T0057'; fix='Anahtari OS keychain / secret manager''a tasiyin; anahtari rotasyona alin.' }
 $CATALOG['CRED_IN_ENV_FILE'] = @{ sev='high'; title='.env / config dosyasinda duz metin AI API anahtari'; asi='ASI03'; llm='LLM02'; atlas='AML.T0057'; fix='Secret manager kullanin; .env''i repo disinda tutun; anahtari rotasyona alin.' }
@@ -238,6 +245,8 @@ $RX['OC_PROC'] = '(?i)(?:^|[\\/\s\"''])opencode(?:2|-cli|-desktop)?(?:\.exe)?(?=
 $RX['OC_PLUGIN_EXT_NET'] = 'https?://(?!localhost|127\.0\.0\.1|\[::1\])[^\s''\"`)]+'
 $RX['OC_PLUGIN_SECRET_ACCESS'] = '(?i)(process\.env|Bun\.env|auth\.json|mcp-auth\.json|\.ssh/|id_rsa|id_ed25519|\.aws/credentials|\.env\b|\.netrc|\.git-credentials|keychain)'
 $RX['OC_PLUGIN_OBF'] = '(?i)(\beval\s*\(|new\s+Function\s*\(|child_process[^\n]{0,80}(curl|wget|base64)|fromCharCode\s*\()'
+$RX['MCP_SERVER_PROC'] = '(?i)(\bmcp\b|mcp[-_]server|modelcontextprotocol|server-filesystem|server-github|fastmcp|supergateway)'
+$RX['XML_SERVER_HINT'] = '(?i)\b(programPath|command|serverUrl|mcpServers?)\b'
 $RX['TAG_CHARS'] = '\uDB40[\uDC00-\uDC7F]'
 $RX['APPX'] = 'Copilot|ChatGPT|OpenAI|Perplexity|Claude|Anthropic|Grok|DeepSeek|Gemini|Recall|WindowsAI|Microsoft\.Windows\.Ai'
 $AI_CLI = New-Object System.Collections.ArrayList
@@ -433,6 +442,9 @@ $SKILL_IGNORE_FILES = @('.DS_Store', 'Thumbs.db', 'desktop.ini')
 $SKILL_IGNORE_DIRS = @('.git', '__pycache__')
 $HASH_KEYS = @('sha256', 'sha256_normalized', 'digest', 'digest_normalized', 'approved_digest', 'value_hash')
 $AUTH_SCHEME_WORDS = @('', 'api-key', 'apikey', 'basic', 'bearer', 'key', 'token')
+$MCP_STD_KEYS = @('mcpServers', 'mcp_servers', 'servers', 'mcp', 'context_servers', 'mcpServerConfigs')
+$MCP_NOT_SERVER_KEYS = @('lsp', 'formatter', 'formatters', 'hooks', 'hook', 'command', 'commands', 'agent', 'agents', 'mode', 'modes', 'provider', 'providers', 'tasks', 'launch', 'languages', 'language_servers', 'profiles', 'extensions', 'plugins', 'tools', 'keybinds', 'experimental', 'projects')
+$MCP_TRANSPORT_WORDS = @('local', 'remote', 'stdio', 'sse', 'http', 'streamable-http', 'streamablehttp', 'streamable_http')
 $MCP_LOCS_WIN = New-Object System.Collections.ArrayList
 [void]$MCP_LOCS_WIN.Add(@('Claude Desktop', 'AppData/Roaming/Claude/claude_desktop_config.json', 'json'))
 [void]$MCP_LOCS_WIN.Add(@('Claude Desktop Extensions', 'AppData/Roaming/Claude/Claude Extensions/*/manifest.json', 'mcpb'))
@@ -454,7 +466,7 @@ $MCP_LOCS_WIN = New-Object System.Collections.ArrayList
 [void]$MCP_LOCS_WIN.Add(@('Amazon Q', '.aws/amazonq/mcp.json', 'json'))
 [void]$MCP_LOCS_WIN.Add(@('Goose', 'AppData/Roaming/Block/goose/config/config.yaml', 'yaml'))
 [void]$MCP_LOCS_WIN.Add(@('Warp', 'AppData/Local/warp/Warp/data/mcp.json', 'json'))
-[void]$MCP_LOCS_WIN.Add(@('JetBrains (AI Assistant)', 'AppData/Roaming/JetBrains/*/options/mcp*.xml', 'raw'))
+[void]$MCP_LOCS_WIN.Add(@('JetBrains (AI Assistant)', 'AppData/Roaming/JetBrains/*/options/*mcp*.xml', 'raw'))
 [void]$MCP_LOCS_WIN.Add(@('Claude Code (global)', '.claude.json', 'claude-code'))
 [void]$MCP_LOCS_WIN.Add(@('Claude Code (settings)', '.claude/settings.json', 'json'))
 [void]$MCP_LOCS_WIN.Add(@('Claude Code (settings local)', '.claude/settings.local.json', 'json'))
@@ -478,7 +490,7 @@ $MCP_LOCS_UNIX = New-Object System.Collections.ArrayList
 [void]$MCP_LOCS_UNIX.Add(@('Zed', '.config/zed/settings.json', 'zed'))
 [void]$MCP_LOCS_UNIX.Add(@('Goose', '.config/goose/config.yaml', 'yaml'))
 [void]$MCP_LOCS_UNIX.Add(@('Warp', '.warp/mcp.json', 'json'))
-[void]$MCP_LOCS_UNIX.Add(@('JetBrains (AI Assistant)', '.config/JetBrains/*/options/mcp*.xml', 'raw'))
+[void]$MCP_LOCS_UNIX.Add(@('JetBrains (AI Assistant)', '.config/JetBrains/*/options/*mcp*.xml', 'raw'))
 [void]$MCP_LOCS_UNIX.Add(@('5ire', '.config/5ire/mcp.json', 'json'))
 [void]$MCP_LOCS_UNIX.Add(@('Cursor (global)', '.cursor/mcp.json', 'json'))
 [void]$MCP_LOCS_UNIX.Add(@('Windsurf', '.codeium/windsurf/mcp_config.json', 'json'))
@@ -1133,7 +1145,8 @@ function FilePerms([string]$path) {
 function Which([string]$name) {
     # PATH'te calistirilabilir dosya; Windows'ta PATHEXT uzantili olan tercih edilir (npm'in uzantisiz sh sarmalayicilari degil)
     if (-not $name) { return $null }
-    $all = @(Get-Command -Name $name -CommandType Application -All -ErrorAction SilentlyContinue)
+    # Ignore: bulunamayan komut $Error listesine eklenmez (kurulu olmayan arac betik hatasi degildir)
+    $all = @(Get-Command -Name $name -CommandType Application -All -ErrorAction Ignore)
     if ($all.Count -eq 0) { return $null }
     if ($script:IsWin) {
         foreach ($c in $all) { if (RxIs ([string]$c.Path) '(?i)\.(exe|cmd|bat|com)$') { return [string]$c.Path } }
@@ -1396,6 +1409,695 @@ function AddMcpF($server) {
 }
 
 # =========================================================================== #
+# Bicim okuyuculari: sade YAML, salt-okunur SQLite sayfa okuyucusu
+# (Python karsiliklari: _parse_yaml_min; SQLite icin ps/sqlite_ref.py referansi)
+# =========================================================================== #
+
+# ---- YAML (konfig dosyalari icin alt kume) ----
+# Blok esleme / dizi, satir ici akis koleksiyonlari, tirnakli ve duz skalerler, yorumlar, '|' ve '>' blok metinleri.
+# Anchor/alias, etiket, cok satirli akis koleksiyonu ve cok satirli duz skaler desteklenmez.
+$script:YAML_TRUE = @('true', 'True', 'TRUE', 'yes', 'Yes', 'YES', 'on', 'On', 'ON')
+$script:YAML_FALSE = @('false', 'False', 'FALSE', 'no', 'No', 'NO', 'off', 'Off', 'OFF')
+$script:YAML_QOPEN = " `t[{,:"
+$script:YAML_NOKEY = '[{&*!|>%@`#'
+$script:CH_DQ = [char]34
+$script:CH_SQ = [char]39
+$script:CH_BS = [char]92
+$script:CH_SP = [char]32
+$script:CH_TAB = [char]9
+
+function YamlStripComment([string]$line) {
+    # Tirnak disindaki ' #...' yorumunu atar
+    $q = $null
+    $n = $line.Length
+    $i = 0
+    while ($i -lt $n) {
+        $ch = $line[$i]
+        if ($null -ne $q) {
+            if (($q -ceq $script:CH_DQ) -and ($ch -ceq $script:CH_BS)) { $i += 2; continue }
+            if ($ch -ceq $q) {
+                if (($q -ceq $script:CH_SQ) -and (($i + 1) -lt $n) -and ($line[$i + 1] -ceq $script:CH_SQ)) { $i += 2; continue }
+                $q = $null
+            }
+        }
+        elseif ((($ch -ceq $script:CH_DQ) -or ($ch -ceq $script:CH_SQ)) -and (($i -eq 0) -or ($script:YAML_QOPEN.IndexOf($line[$i - 1]) -ge 0))) { $q = $ch }
+        elseif (($ch -ceq [char]35) -and (($i -eq 0) -or ($line[$i - 1] -ceq $script:CH_SP) -or ($line[$i - 1] -ceq $script:CH_TAB))) { return $line.Substring(0, $i).TrimEnd() }
+        $i++
+    }
+    return $line.TrimEnd()
+}
+function YamlUnquoteDouble([string]$s) {
+    if ($s.IndexOf($script:CH_BS) -lt 0) { return $s }
+    $sb = New-Object System.Text.StringBuilder
+    $n = $s.Length
+    $i = 0
+    while ($i -lt $n) {
+        $ch = $s[$i]
+        if (($ch -ceq $script:CH_BS) -and (($i + 1) -lt $n)) {
+            $nx = [string]$s[$i + 1]
+            if (($nx -ceq 'u') -and (($i + 6) -le $n) -and (RxIs ($s.Substring($i + 2, 4)) '^[0-9a-fA-F]{4}$')) {
+                [void]$sb.Append([char][System.Convert]::ToInt32($s.Substring($i + 2, 4), 16)); $i += 6; continue
+            }
+            if (($nx -ceq 'x') -and (($i + 4) -le $n) -and (RxIs ($s.Substring($i + 2, 2)) '^[0-9a-fA-F]{2}$')) {
+                [void]$sb.Append([char][System.Convert]::ToInt32($s.Substring($i + 2, 2), 16)); $i += 4; continue
+            }
+            if ($nx -ceq 'n') { [void]$sb.Append([char]10) }
+            elseif ($nx -ceq 't') { [void]$sb.Append([char]9) }
+            elseif ($nx -ceq 'r') { [void]$sb.Append([char]13) }
+            elseif ($nx -ceq '0') { [void]$sb.Append([char]0) }
+            else { [void]$sb.Append($nx) }
+            $i += 2
+            continue
+        }
+        [void]$sb.Append($ch)
+        $i++
+    }
+    return $sb.ToString()
+}
+function YamlFlowWs($f) {
+    while (($f.pos -lt $f.n) -and (($f.t[$f.pos] -ceq $script:CH_SP) -or ($f.t[$f.pos] -ceq $script:CH_TAB))) { $f.pos = $f.pos + 1 }
+}
+function YamlFlowToken($f, [string]$stops) {
+    YamlFlowWs $f
+    if (($f.pos -lt $f.n) -and (($f.t[$f.pos] -ceq $script:CH_DQ) -or ($f.t[$f.pos] -ceq $script:CH_SQ))) {
+        $q = $f.t[$f.pos]
+        $i = $f.pos + 1
+        while ($i -lt $f.n) {
+            if (($q -ceq $script:CH_DQ) -and ($f.t[$i] -ceq $script:CH_BS)) { $i += 2; continue }
+            if ($f.t[$i] -ceq $q) {
+                if (($q -ceq $script:CH_SQ) -and (($i + 1) -lt $f.n) -and ($f.t[$i + 1] -ceq $script:CH_SQ)) { $i += 2; continue }
+                break
+            }
+            $i++
+        }
+        if ($i -ge $f.n) { $f.err = $true; return $null }
+        $raw = $f.t.Substring($f.pos, $i + 1 - $f.pos)
+        $f.pos = $i + 1
+        return ,(YamlScalar $raw)
+    }
+    $i = $f.pos
+    while (($i -lt $f.n) -and ($stops.IndexOf($f.t[$i]) -lt 0)) { $i++ }
+    $raw = $f.t.Substring($f.pos, $i - $f.pos)
+    $f.pos = $i
+    return ,(YamlScalar $raw)
+}
+function YamlFlowValue($f, [string]$stops, [int]$depth) {
+    YamlFlowWs $f
+    if (($f.pos -ge $f.n) -or ($depth -gt 40)) { $f.err = $true; return $null }
+    $c = $f.t[$f.pos]
+    if ($c -ceq [char]91) {
+        $f.pos = $f.pos + 1
+        $out = (NewList)
+        while ($true) {
+            # adim siniri: beklenmeyen bir hata konumu ilerletmezse dongu sonsuza kadar surmesin
+            $f.steps = $f.steps + 1
+            if ($f.steps -gt (($f.n * 4) + 100)) { $f.err = $true; return $null }
+            YamlFlowWs $f
+            if ($f.pos -ge $f.n) { $f.err = $true; return $null }
+            if ($f.t[$f.pos] -ceq [char]93) { $f.pos = $f.pos + 1; return ,$out }
+            $v = YamlFlowValue $f ',]' ($depth + 1)
+            if ($f.err) { return $null }
+            [void]$out.Add($v)
+            YamlFlowWs $f
+            if (($f.pos -lt $f.n) -and ($f.t[$f.pos] -ceq [char]44)) { $f.pos = $f.pos + 1 }
+            elseif (($f.pos -lt $f.n) -and ($f.t[$f.pos] -ceq [char]93)) { $f.pos = $f.pos + 1; return ,$out }
+            else { $f.err = $true; return $null }
+        }
+    }
+    if ($c -ceq [char]123) {
+        $f.pos = $f.pos + 1
+        $d = New-Object System.Collections.Specialized.OrderedDictionary
+        while ($true) {
+            $f.steps = $f.steps + 1
+            if ($f.steps -gt (($f.n * 4) + 100)) { $f.err = $true; return $null }
+            YamlFlowWs $f
+            if ($f.pos -ge $f.n) { $f.err = $true; return $null }
+            if ($f.t[$f.pos] -ceq [char]125) { $f.pos = $f.pos + 1; return $d }
+            $k = YamlFlowToken $f ':,}'
+            if ($f.err) { return $null }
+            YamlFlowWs $f
+            $v = $null
+            if (($f.pos -lt $f.n) -and ($f.t[$f.pos] -ceq [char]58)) {
+                $f.pos = $f.pos + 1
+                YamlFlowWs $f
+                if (($f.pos -lt $f.n) -and ($f.t[$f.pos] -cne [char]44) -and ($f.t[$f.pos] -cne [char]125)) {
+                    $v = YamlFlowValue $f ',}' ($depth + 1)
+                    if ($f.err) { return $null }
+                }
+            }
+            $d[(PyS $k)] = $v
+            YamlFlowWs $f
+            if (($f.pos -lt $f.n) -and ($f.t[$f.pos] -ceq [char]44)) { $f.pos = $f.pos + 1 }
+            elseif (($f.pos -lt $f.n) -and ($f.t[$f.pos] -ceq [char]125)) { $f.pos = $f.pos + 1; return $d }
+            else { $f.err = $true; return $null }
+        }
+    }
+    return ,(YamlFlowToken $f $stops)
+}
+function YamlFlow([string]$t) {
+    # Tek satirlik akis koleksiyonu: [a, "b", {k: v}] / {a: 1, b: [x]}.  @{ ok; value }
+    $f = @{ t = $t; n = $t.Length; pos = 0; err = $false; steps = 0 }
+    $v = YamlFlowValue $f '' 0
+    if (-not $f.err) { YamlFlowWs $f; if ($f.pos -ne $f.n) { $f.err = $true } }
+    if ($f.err) { return @{ ok = $false; value = $null } }
+    return @{ ok = $true; value = $v }
+}
+function YamlScalar([string]$t) {
+    $t = $t.Trim()
+    $n = $t.Length
+    if (($n -eq 0) -or ($t -ceq '~') -or ($t -ceq 'null') -or ($t -ceq 'Null') -or ($t -ceq 'NULL')) { return $null }
+    if (($n -ge 2) -and ($t[0] -ceq $script:CH_DQ) -and ($t[$n - 1] -ceq $script:CH_DQ)) { return (YamlUnquoteDouble ($t.Substring(1, $n - 2))) }
+    if (($n -ge 2) -and ($t[0] -ceq $script:CH_SQ) -and ($t[$n - 1] -ceq $script:CH_SQ)) { return $t.Substring(1, $n - 2).Replace("''", "'") }
+    if (($t[0] -ceq [char]91) -or ($t[0] -ceq [char]123)) {
+        $fv = YamlFlow $t
+        if ($fv.ok) { return ,$fv.value }
+        return $t
+    }
+    if ($script:YAML_TRUE -ccontains $t) { return $true }
+    if ($script:YAML_FALSE -ccontains $t) { return $false }
+    if (($n -le 18) -and (RxIs $t '^[-+]?[0-9]+$')) {
+        try {
+            $iv = [System.Int64]::Parse($t, [System.Globalization.CultureInfo]::InvariantCulture)
+            if (($iv -le 2147483647) -and ($iv -ge -2147483648)) { return [int]$iv }
+            return $iv
+        } catch { DropLastError; return $t }
+    }
+    if (RxIs $t '^[-+]?([0-9]+\.[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$') {
+        try { return [System.Double]::Parse($t, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture) }
+        catch { DropLastError; return $t }
+    }
+    return $t
+}
+function YamlSplitKey([string]$t) {
+    # 'anahtar: deger' -> @(anahtar, deger); esleme satiri degilse $null
+    $n = $t.Length
+    if (($n -eq 0) -or ($script:YAML_NOKEY.IndexOf($t[0]) -ge 0)) { return $null }
+    if (($t[0] -ceq $script:CH_DQ) -or ($t[0] -ceq $script:CH_SQ)) {
+        $q = $t[0]
+        $i = 1
+        while ($i -lt $n) {
+            if (($q -ceq $script:CH_DQ) -and ($t[$i] -ceq $script:CH_BS)) { $i += 2; continue }
+            if ($t[$i] -ceq $q) {
+                if (($q -ceq $script:CH_SQ) -and (($i + 1) -lt $n) -and ($t[$i + 1] -ceq $script:CH_SQ)) { $i += 2; continue }
+                break
+            }
+            $i++
+        }
+        if ($i -ge $n) { return $null }
+        $rest = $t.Substring($i + 1).TrimStart([char[]]@($script:CH_SP, $script:CH_TAB))
+        if (($rest.Length -eq 0) -or ($rest[0] -cne [char]58)) { return $null }
+        if (($rest.Length -gt 1) -and ($rest[1] -cne $script:CH_SP) -and ($rest[1] -cne $script:CH_TAB)) { return $null }
+        $qk = YamlScalar ($t.Substring(0, $i + 1))
+        return ,@((PyS $qk), $rest.Substring(1).Trim())
+    }
+    $i = 0
+    $j = -1
+    while ($true) {
+        $j = $t.IndexOf([char]58, $i)
+        if ($j -lt 0) { return $null }
+        if (($j -eq ($n - 1)) -or ($t[$j + 1] -ceq $script:CH_SP) -or ($t[$j + 1] -ceq $script:CH_TAB)) { break }
+        $i = $j + 1
+    }
+    $key = $t.Substring(0, $j).Trim()
+    if ($key.Length -eq 0) { return $null }
+    return ,@($key, $t.Substring($j + 1).Trim())
+}
+function YamlIsSeq([string]$t) { return (($t -ceq '-') -or $t.StartsWith('- ', [System.StringComparison]::Ordinal)) }
+function YamlSkipDeeper($y, [int]$pos, [int]$ind) {
+    while (($pos -lt $y.n) -and ([int]$y.L[$pos][0] -gt $ind)) { $pos++ }
+    return $pos
+}
+function YamlBlockScalar($y, [int]$pos, [int]$ind) {
+    $parts = (NewList)
+    while (($pos -lt $y.n) -and ([int]$y.L[$pos][0] -gt $ind)) { [void]$parts.Add([string]$y.L[$pos][1]); $pos++ }
+    $y.pos = $pos
+    return ($parts -join "`n")
+}
+function YamlNode($y, [int]$pos, [int]$depth) {
+    # $pos'taki dugumu okur; sonraki satirin konumu $y.pos'a yazilir
+    if ($depth -gt 60) { $y.err = $true; $y.pos = $y.n; return $null }
+    $ind = [int]$y.L[$pos][0]
+    $t = [string]$y.L[$pos][1]
+    if (YamlIsSeq $t) { return ,(YamlSeq $y $pos $ind $depth) }
+    if ($null -ne (YamlSplitKey $t)) { return (YamlMap $y $pos $ind $depth) }
+    $v = YamlScalar $t
+    $y.pos = YamlSkipDeeper $y ($pos + 1) $ind
+    return ,$v
+}
+function YamlSeq($y, [int]$pos, [int]$ind, [int]$depth) {
+    $out = (NewList)
+    while ((-not $y.err) -and ($pos -lt $y.n) -and ([int]$y.L[$pos][0] -eq $ind) -and (YamlIsSeq ([string]$y.L[$pos][1]))) {
+        $y.steps = $y.steps + 1
+        if ($y.steps -gt $y.maxSteps) { $y.err = $true; break }
+        $t = [string]$y.L[$pos][1]
+        $rest = $t.Substring(1).TrimStart($script:CH_SP)
+        $v = $null
+        if ($rest.Length -eq 0) {
+            if ((($pos + 1) -lt $y.n) -and ([int]$y.L[$pos + 1][0] -gt $ind)) { $v = YamlNode $y ($pos + 1) ($depth + 1); $pos = [int]$y.pos }
+            else { $pos++ }
+        }
+        elseif (RxIs $rest '^[|>][+-]?[0-9]?$') { $v = YamlBlockScalar $y ($pos + 1) $ind; $pos = [int]$y.pos }
+        elseif ((YamlIsSeq $rest) -or ($null -ne (YamlSplitKey $rest))) {
+            # satir ici yapi ("- name: x"): icerigin basladigi sutun girinti kabul edilip ayni satir yeniden okunur
+            $y.L[$pos] = @(($ind + ($t.Length - $rest.Length)), $rest)
+            $v = YamlNode $y $pos ($depth + 1)
+            $pos = [int]$y.pos
+        }
+        else { $v = YamlScalar $rest; $pos++ }
+        $pos = YamlSkipDeeper $y $pos $ind
+        [void]$out.Add($v)
+    }
+    $y.pos = $pos
+    return ,$out
+}
+function YamlMap($y, [int]$pos, [int]$ind, [int]$depth) {
+    $out = New-Object System.Collections.Specialized.OrderedDictionary
+    while ((-not $y.err) -and ($pos -lt $y.n) -and ([int]$y.L[$pos][0] -eq $ind)) {
+        $y.steps = $y.steps + 1
+        if ($y.steps -gt $y.maxSteps) { $y.err = $true; break }
+        $t = [string]$y.L[$pos][1]
+        if (YamlIsSeq $t) { break }
+        $kv = YamlSplitKey $t
+        if ($null -eq $kv) { $pos++; continue }
+        $key = [string]$kv[0]
+        $rest = [string]$kv[1]
+        $v = $null
+        if ($rest.Length -eq 0) {
+            if ((($pos + 1) -lt $y.n) -and ([int]$y.L[$pos + 1][0] -gt $ind)) { $v = YamlNode $y ($pos + 1) ($depth + 1); $pos = [int]$y.pos }
+            elseif ((($pos + 1) -lt $y.n) -and ([int]$y.L[$pos + 1][0] -eq $ind) -and (YamlIsSeq ([string]$y.L[$pos + 1][1]))) { $v = YamlSeq $y ($pos + 1) $ind ($depth + 1); $pos = [int]$y.pos }
+            else { $pos++ }
+        }
+        elseif (RxIs $rest '^[|>][+-]?[0-9]?$') { $v = YamlBlockScalar $y ($pos + 1) $ind; $pos = [int]$y.pos }
+        else { $v = YamlScalar $rest; $pos++ }
+        $pos = YamlSkipDeeper $y $pos $ind
+        $out[$key] = $v
+    }
+    $y.pos = $pos
+    return $out
+}
+function YamlHasContent([string]$text) {
+    foreach ($ln in ($text -split "\r\n|\r|\n")) {
+        $s = ([string]$ln).Trim()
+        if (($s.Length -gt 0) -and (-not $s.StartsWith('#', [System.StringComparison]::Ordinal)) -and ($s -cne '---') -and ($s -cne '...')) { return $true }
+    }
+    return $false
+}
+function ParseYamlMin([string]$text) {
+    # Ayristirilan deger; icerik yoksa ya da belge cok derinse $null
+    $lines = (NewList)
+    foreach ($ln0 in ($text -split "\r\n|\r|\n")) {
+        $ln = [string]$ln0
+        $lead = $ln.Substring(0, $ln.Length - $ln.TrimStart([char[]]@($script:CH_SP, $script:CH_TAB)).Length)
+        if ($lead.IndexOf($script:CH_TAB) -ge 0) { $ln = $lead.Replace("`t", '  ') + $ln.Substring($lead.Length) }
+        $s = YamlStripComment $ln
+        $st = $s.Trim()
+        if (($st.Length -eq 0) -or ($st -ceq '---') -or ($st -ceq '...') -or $st.StartsWith('%', [System.StringComparison]::Ordinal)) { continue }
+        [void]$lines.Add(@(($s.Length - $s.TrimStart($script:CH_SP).Length), $st))
+    }
+    if ($lines.Count -eq 0) { return $null }
+    $y = @{ L = $lines; n = $lines.Count; pos = 0; err = $false; steps = 0; maxSteps = (($lines.Count * 20) + 1000) }
+    $v = YamlNode $y 0 0
+    if ($y.err) { return $null }
+    return ,$v
+}
+
+# ---- SQLite: salt-okunur sayfa okuyucusu (surucu gerektirmez) ----
+# Ana dosya + (varsa ve tutarliysa) -wal dosyasindaki commit edilmis sayfalar okunur; dosyalar FileShare.ReadWrite ile
+# acilir, hicbir sey yazilmaz. Tablo adlari sqlite_master'dan, satir sayilari b-agaci yapraklarindan elde edilir.
+$script:SQ_MAX_PAGES = 150000
+$script:SQ_MAX_PAYLOAD = 16777216
+
+function SqBe16($b, [int]$o) { return (([int]$b[$o] -shl 8) -bor [int]$b[$o + 1]) }
+function SqBe32($b, [int]$o) { return ((([int64]$b[$o]) -shl 24) -bor (([int64]$b[$o + 1]) -shl 16) -bor (([int64]$b[$o + 2]) -shl 8) -bor ([int64]$b[$o + 3])) }
+function SqClose($st) {
+    if ($null -eq $st) { return }
+    foreach ($k in @('fs', 'wfs')) {
+        try { if ($null -ne $st[$k]) { $st[$k].Close() } } catch { }
+        $st[$k] = $null
+    }
+}
+function SqRead($st, [int64]$n, [int]$off, [int]$ln, $buf) {
+    # $n numarali sayfanin $off konumundan $ln bayti $buf'a okur
+    if (($n -lt 1) -or (($off + $ln) -gt $st.page)) { return $false }
+    $f = $null
+    [int64]$fpos = 0
+    if ($st.wal.ContainsKey($n)) {
+        $f = $st.wfs
+        $fpos = [int64]$st.wal[$n] + $off
+    } else {
+        $f = $st.fs
+        $fpos = ($n - 1) * [int64]$st.page + $off
+        if (($fpos + $ln) -gt $st.flen) { return $false }
+    }
+    try {
+        [void]$f.Seek($fpos, [System.IO.SeekOrigin]::Begin)
+        $got = 0
+        while ($got -lt $ln) {
+            $r = $f.Read($buf, $got, $ln - $got)
+            if ($r -le 0) { break }
+            $got += $r
+        }
+        return ($got -eq $ln)
+    } catch { return $false }
+}
+function SqOpen([string]$path) {
+    # Durum tablosu ya da $null
+    $st = @{ fs = $null; wfs = $null; wal = (New-Object 'System.Collections.Generic.Dictionary[int64,int64]'); page = 0; usable = 0; enc = 1; flen = [int64]0; visited = 0; vo = 0 }
+    try {
+        $st.fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $st.flen = [int64]$st.fs.Length
+        $hdr = New-Object byte[] 100
+        if ($st.flen -ge 100) {
+            [void]$st.fs.Seek(0, [System.IO.SeekOrigin]::Begin)
+            $r0 = $st.fs.Read($hdr, 0, 100)
+            if (($r0 -eq 100) -and ([System.Text.Encoding]::ASCII.GetString($hdr, 0, 15) -ceq 'SQLite format 3') -and ([int]$hdr[15] -eq 0)) {
+                $psz = SqBe16 $hdr 16
+                if ($psz -eq 1) { $st.page = 65536 } else { $st.page = [int]$psz }
+            }
+        }
+        $wp = $path + '-wal'
+        if (IsFile $wp) {
+            $w = $null
+            $keep = $false
+            try {
+                $w = New-Object System.IO.FileStream($wp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                [int64]$wlen = $w.Length
+                $wh = New-Object byte[] 32
+                $r1 = 0
+                if ($wlen -ge 32) { $r1 = $w.Read($wh, 0, 32) }
+                if ($r1 -eq 32) {
+                    $magic = SqBe32 $wh 0
+                    [int64]$wps = SqBe32 $wh 8
+                    if ($wps -eq 0) { $wps = 65536 }
+                    if ((($magic -eq 0x377F0682) -or ($magic -eq 0x377F0683)) -and (($st.page -eq 0) -or ($wps -eq $st.page)) -and ($wps -ge 512) -and ($wps -le 65536)) {
+                        $s1 = SqBe32 $wh 16
+                        $s2 = SqBe32 $wh 20
+                        $pend = New-Object 'System.Collections.Generic.Dictionary[int64,int64]'
+                        [int64]$woff = 32
+                        $fh = New-Object byte[] 24
+                        $frames = 0
+                        while ((($woff + 24 + $wps) -le $wlen) -and ($frames -lt 400000)) {
+                            $frames++
+                            [void]$w.Seek($woff, [System.IO.SeekOrigin]::Begin)
+                            $r2 = $w.Read($fh, 0, 24)
+                            if ($r2 -ne 24) { break }
+                            if (((SqBe32 $fh 8) -ne $s1) -or ((SqBe32 $fh 12) -ne $s2)) { break }
+                            [int64]$pgno = SqBe32 $fh 0
+                            if ($pgno -lt 1) { break }
+                            $pend[$pgno] = [int64]($woff + 24)
+                            if ((SqBe32 $fh 4) -ne 0) {
+                                # commit cercevesi: bekleyen sayfalar gecerli olur
+                                foreach ($kv in $pend.GetEnumerator()) { $st.wal[[int64]$kv.Key] = [int64]$kv.Value }
+                                $pend.Clear()
+                            }
+                            $woff = $woff + 24 + $wps
+                        }
+                        if ($st.wal.get_Count() -gt 0) {
+                            $keep = $true
+                            $st.wfs = $w
+                            if ($st.page -eq 0) { $st.page = [int]$wps }
+                        }
+                    }
+                }
+            } catch { $keep = $false; $st.wal.Clear() }
+            if ((-not $keep) -and ($null -ne $w)) { try { $w.Close() } catch { } }
+        }
+        if (($st.page -lt 512) -or ($st.page -gt 65536) -or (($st.page -band ($st.page - 1)) -ne 0)) { SqClose $st; return $null }
+        $h1 = New-Object byte[] 100
+        $okh = SqRead $st 1 0 100 $h1
+        if ((-not $okh) -or ([System.Text.Encoding]::ASCII.GetString($h1, 0, 15) -cne 'SQLite format 3') -or ([int]$h1[15] -ne 0)) { SqClose $st; return $null }
+        $st.usable = [int]$st.page - [int]$h1[20]
+        $e1 = SqBe32 $h1 56
+        if (($e1 -eq 2) -or ($e1 -eq 3)) { $st.enc = [int]$e1 } else { $st.enc = 1 }
+        if ($st.usable -lt 480) { SqClose $st; return $null }
+        return $st
+    } catch {
+        SqClose $st
+        return $null
+    }
+}
+function SqVarint($st, $b, [int]$o, [int]$lim) {
+    # $b[$o..] konumundan varint okur; yeni konum $st.vo. Tasmada -1
+    [int64]$v = 0
+    for ($i = 0; $i -lt 9; $i++) {
+        if ($o -ge $lim) { $st.vo = $o; return -1 }
+        $c = [int]$b[$o]
+        $o++
+        if ($i -eq 8) { $v = ($v -shl 8) -bor $c; break }
+        $v = ($v -shl 7) -bor ($c -band 127)
+        if ($c -lt 128) { break }
+    }
+    $st.vo = $o
+    return $v
+}
+function SqCount($st, [int64]$root) {
+    # Agactaki satir sayisi; sayfa okunamazsa ya da sinir asilirsa -1
+    if ($root -lt 1) { return -1 }
+    $stack = New-Object 'System.Collections.Generic.List[int64]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[int64]'
+    [void]$stack.Add($root)
+    [int64]$total = 0
+    $hb = New-Object byte[] 12
+    $pg = New-Object byte[] ([int]$st.page)
+    $psz = [int]$st.page
+    while ($stack.Count -gt 0) {
+        $top = $stack.Count - 1
+        [int64]$n = $stack[$top]
+        $stack.RemoveAt($top)
+        if (-not $seen.Add($n)) { return -1 }
+        $st.visited = $st.visited + 1
+        if ($st.visited -gt $script:SQ_MAX_PAGES) { return -1 }
+        $h = 0
+        if ($n -eq 1) { $h = 100 }
+        if (-not (SqRead $st $n $h 12 $hb)) { return -1 }
+        $t = [int]$hb[0]
+        $nc = ([int]$hb[3] -shl 8) -bor [int]$hb[4]
+        if (($t -eq 13) -or ($t -eq 10)) { $total += $nc }
+        elseif (($t -eq 5) -or ($t -eq 2)) {
+            if ($t -eq 2) { $total += $nc }
+            if (-not (SqRead $st $n 0 $psz $pg)) { return -1 }
+            for ($i = 0; $i -lt $nc; $i++) {
+                $ptr = ([int]$pg[$h + 12 + 2 * $i] -shl 8) -bor [int]$pg[$h + 13 + 2 * $i]
+                if (($ptr + 4) -gt $psz) { return -1 }
+                [void]$stack.Add((SqBe32 $pg $ptr))
+            }
+            [void]$stack.Add((SqBe32 $hb 8))
+        }
+        else { return -1 }
+    }
+    return $total
+}
+function SqLeafPages($st, [int64]$root) {
+    # Tablo agacinin yaprak sayfa numaralari, soldan saga; hata durumunda $null
+    $out = (NewList)
+    $stack = New-Object 'System.Collections.Generic.List[int64]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[int64]'
+    [void]$stack.Add($root)
+    $hb = New-Object byte[] 12
+    $pg = New-Object byte[] ([int]$st.page)
+    $psz = [int]$st.page
+    while ($stack.Count -gt 0) {
+        $top = $stack.Count - 1
+        [int64]$n = $stack[$top]
+        $stack.RemoveAt($top)
+        if (-not $seen.Add($n)) { return $null }
+        $st.visited = $st.visited + 1
+        if ($st.visited -gt $script:SQ_MAX_PAGES) { return $null }
+        $h = 0
+        if ($n -eq 1) { $h = 100 }
+        if (-not (SqRead $st $n $h 12 $hb)) { return $null }
+        $t = [int]$hb[0]
+        if ($t -eq 13) { [void]$out.Add($n) }
+        elseif ($t -eq 5) {
+            $nc = ([int]$hb[3] -shl 8) -bor [int]$hb[4]
+            if (-not (SqRead $st $n 0 $psz $pg)) { return $null }
+            [void]$stack.Add((SqBe32 $hb 8))
+            for ($i = $nc - 1; $i -ge 0; $i--) {
+                $ptr = ([int]$pg[$h + 12 + 2 * $i] -shl 8) -bor [int]$pg[$h + 13 + 2 * $i]
+                if (($ptr + 4) -gt $psz) { return $null }
+                [void]$stack.Add((SqBe32 $pg $ptr))
+            }
+        }
+        else { return $null }
+    }
+    return ,$out
+}
+function SqText($st, $b, [int]$o, [int]$ln) {
+    if ($ln -le 0) { return '' }
+    if ($st.enc -eq 2) { return [System.Text.Encoding]::Unicode.GetString($b, $o, $ln) }
+    if ($st.enc -eq 3) { return [System.Text.Encoding]::BigEndianUnicode.GetString($b, $o, $ln) }
+    return [System.Text.Encoding]::UTF8.GetString($b, $o, $ln)
+}
+function SqInt($b, [int]$o, [int]$ln) {
+    [int64]$v = 0
+    for ($i = 0; $i -lt $ln; $i++) { $v = ($v -shl 8) -bor ([int64]$b[$o + $i]) }
+    if (($ln -gt 0) -and ($ln -lt 8) -and ([int]$b[$o] -ge 128)) { $v = $v - (([int64]1) -shl (8 * $ln)) }
+    return $v
+}
+function SqCellPayload($st, $pg, [int]$ptr, [int]$maxlen) {
+    # Tablo yapragi hucresi: tum yuk (tasma sayfalari dahil, en cok $maxlen bayt). byte[] ya da $null
+    $psz = [int]$st.page
+    [int64]$plen = SqVarint $st $pg $ptr $psz
+    if ($plen -lt 0) { return $null }
+    [void](SqVarint $st $pg ([int]$st.vo) $psz)
+    $o = [int]$st.vo
+    [int64]$usz = $st.usable
+    [int64]$xmax = $usz - 35
+    [int64]$loc = 0
+    if ($plen -le $xmax) { $loc = $plen }
+    else {
+        [int64]$mmin = [int64][System.Math]::Floor(([double](($usz - 12) * 32)) / 255.0) - 23
+        [int64]$kk = $mmin + (($plen - $mmin) % ($usz - 4))
+        if ($kk -le $xmax) { $loc = $kk } else { $loc = $mmin }
+    }
+    if (($o + $loc) -gt $psz) { return $null }
+    [int]$want = $maxlen
+    if ($plen -lt $maxlen) { $want = [int]$plen }
+    $out = New-Object byte[] $want
+    [int]$take = $want
+    if ($loc -lt $want) { $take = [int]$loc }
+    if ($take -gt 0) { [System.Array]::Copy($pg, $o, $out, 0, $take) }
+    [int]$filled = $take
+    if (($plen -gt $loc) -and ($filled -lt $want)) {
+        [int64]$nxt = 0
+        if (($o + $loc + 4) -le $psz) { $nxt = SqBe32 $pg ([int]($o + $loc)) }
+        $ob = New-Object byte[] $psz
+        $guard = 0
+        while (($nxt -ne 0) -and ($filled -lt $want)) {
+            $guard++
+            $st.visited = $st.visited + 1
+            if (($guard -gt 1000000) -or ($st.visited -gt ($script:SQ_MAX_PAGES * 4))) { return $null }
+            if (-not (SqRead $st $nxt 0 $psz $ob)) { return $null }
+            $take = [int]($usz - 4)
+            if ($take -gt ($want - $filled)) { $take = $want - $filled }
+            [System.Array]::Copy($ob, 4, $out, $filled, $take)
+            $filled += $take
+            $nxt = SqBe32 $ob 0
+        }
+    }
+    if ($filled -lt $want) { return $null }
+    return ,$out
+}
+function SqRecord($st, $rec, [int]$maxcols) {
+    # Kayit -> sutun degerleri (ilk $maxcols sutun): TEXT/BLOB metin, tamsayilar sayi, digerleri $null
+    $lim = [int]$rec.Length
+    [int64]$hs = SqVarint $st $rec 0 $lim
+    if (($hs -lt 1) -or ($hs -gt $lim)) { return $null }
+    $ho = [int]$st.vo
+    [int64]$bo = $hs
+    $cols = (NewList)
+    while (($ho -lt $hs) -and ($cols.Count -lt $maxcols)) {
+        [int64]$t = SqVarint $st $rec $ho ([int]$hs)
+        if ($t -lt 0) { return $null }
+        $ho = [int]$st.vo
+        [int64]$ln = 0
+        if ($t -ge 12) { $ln = ($t - 12) -shr 1 }
+        elseif ($t -eq 1) { $ln = 1 }
+        elseif ($t -eq 2) { $ln = 2 }
+        elseif ($t -eq 3) { $ln = 3 }
+        elseif ($t -eq 4) { $ln = 4 }
+        elseif ($t -eq 5) { $ln = 6 }
+        elseif (($t -eq 6) -or ($t -eq 7)) { $ln = 8 }
+        if (($bo + $ln) -gt $lim) { [void]$cols.Add($null); $bo += $ln; continue }
+        if (($t -eq 0) -or ($t -eq 7) -or ($t -eq 10) -or ($t -eq 11)) { [void]$cols.Add($null) }
+        elseif ($t -eq 8) { [void]$cols.Add(0) }
+        elseif ($t -eq 9) { [void]$cols.Add(1) }
+        elseif ($t -le 6) { [void]$cols.Add((SqInt $rec ([int]$bo) ([int]$ln))) }
+        elseif (($t % 2) -eq 1) { [void]$cols.Add((SqText $st $rec ([int]$bo) ([int]$ln))) }
+        elseif ($ln -le 0) { [void]$cols.Add('') }
+        else { [void]$cols.Add([System.Text.Encoding]::UTF8.GetString($rec, [int]$bo, [int]$ln)) }
+        $bo += $ln
+    }
+    return ,$cols
+}
+function SqRows($st, [int64]$root, [int]$maxcols, [int]$maxrows, [int]$maxpayload) {
+    # Tablonun satirlari (rowid sirasiyla), her biri sutun listesi; hata durumunda $null
+    $leaves = SqLeafPages $st $root
+    if ($null -eq $leaves) { return $null }
+    $out = (NewList)
+    $psz = [int]$st.page
+    $pg = New-Object byte[] $psz
+    foreach ($lf in $leaves) {
+        [int64]$n = $lf
+        if (-not (SqRead $st $n 0 $psz $pg)) { return $null }
+        $h = 0
+        if ($n -eq 1) { $h = 100 }
+        $nc = SqBe16 $pg ($h + 3)
+        for ($i = 0; $i -lt $nc; $i++) {
+            $ptr = SqBe16 $pg ($h + 8 + 2 * $i)
+            if (($ptr -lt ($h + 8)) -or ($ptr -ge $psz)) { return $null }
+            $rec = SqCellPayload $st $pg $ptr $maxpayload
+            if ($null -eq $rec) { return $null }
+            $cols = SqRecord $st $rec $maxcols
+            if ($null -eq $cols) { continue }
+            [void]$out.Add($cols)
+            if ($out.Count -ge $maxrows) { return ,$out }
+        }
+    }
+    return ,$out
+}
+function SqTables($st) {
+    # @(ad, kok_sayfa) ciftleri: type='table' ve adi 'sqlite_' ile baslamayanlar, sqlite_master sirasiyla; hata: $null
+    $rows = SqRows $st 1 4 5000 65536
+    if ($null -eq $rows) { return $null }
+    $out = (NewList)
+    foreach ($r in $rows) {
+        if ($r.Count -lt 4) { continue }
+        if (($r[0] -isnot [string]) -or ($r[0] -cne 'table') -or ($r[1] -isnot [string])) { continue }
+        if (($r[3] -isnot [int64]) -and ($r[3] -isnot [int])) { continue }
+        if (([string]$r[1]).ToLowerInvariant().StartsWith('sqlite_', [System.StringComparison]::Ordinal)) { continue }
+        [void]$out.Add(@([string]$r[1], [int64]$r[3]))
+    }
+    return ,$out
+}
+function SqTableCounts([string]$path, [int]$limit = 60) {
+    # Sirali sozluk: tablo adi -> satir sayisi (sayilamayan icin metin). Dosya okunamazsa $null
+    $st = SqOpen $path
+    if ($null -eq $st) { return $null }
+    try {
+        $tabs = SqTables $st
+        if ($null -eq $tabs) { return $null }
+        $out = New-Object System.Collections.Specialized.OrderedDictionary
+        $i = 0
+        foreach ($tb in $tabs) {
+            if ($i -ge $limit) { break }
+            $i++
+            [int64]$c = -1
+            if ([int64]$tb[1] -gt 0) { $c = SqCount $st ([int64]$tb[1]) }
+            if ($c -ge 0) { $out[[string]$tb[0]] = $c } else { $out[[string]$tb[0]] = 'hata: sayilamadi' }
+        }
+        return $out
+    } catch { return $null }
+    finally { SqClose $st }
+}
+function SqKeyValues([string]$path, [string]$table, [int]$maxrows = 200000) {
+    # @(anahtar, deger) ciftleri - iki sutunlu anahtar/deger tablosu (VS Code ItemTable). Okunamazsa $null
+    $st = SqOpen $path
+    if ($null -eq $st) { return $null }
+    try {
+        $tabs = SqTables $st
+        if ($null -eq $tabs) { return $null }
+        [int64]$root = 0
+        $want = $table.ToLowerInvariant()
+        foreach ($tb in $tabs) { if (([string]$tb[0]).ToLowerInvariant() -ceq $want) { $root = [int64]$tb[1] } }
+        if ($root -lt 1) { return $null }
+        $rows = SqRows $st $root 2 $maxrows $script:SQ_MAX_PAYLOAD
+        if ($null -eq $rows) { return $null }
+        $out = (NewList)
+        foreach ($r in $rows) {
+            if ($r.Count -lt 2) { continue }
+            $k = ''
+            if ($null -ne $r[0]) { $k = PyS $r[0] }
+            $v = ''
+            if ($null -ne $r[1]) { $v = PyS $r[1] }
+            [void]$out.Add(@($k, $v))
+        }
+        return ,$out
+    } catch { return $null }
+    finally { SqClose $st }
+}
+
+# =========================================================================== #
 # MCP kesfi (mcp_discovery.py karsiligi)
 # =========================================================================== #
 function ExpandEnv([string]$s) {
@@ -1515,6 +2217,23 @@ function ExtractServers($data, [string]$client, [string]$source, [string]$fmt) {
                 if ($any) { AddServerMap $servers $v $client $source }
             }
             else { AddServerMap $servers $v $client $source }
+        }
+        # Goose: extensions.<ad> = {type: stdio|sse|streamable_http|builtin, cmd, args, envs, uri, enabled}
+        $ext = G $data 'extensions'
+        if (($fmt -ceq 'yaml') -and (IsD $ext)) {
+            foreach ($en in @($ext.get_Keys())) {
+                $er = $ext[$en]
+                if (-not (IsD $er)) { continue }
+                # builtin / platform uzantilari MCP sunucusu degildir
+                if (-not ((Truthy (G $er 'cmd')) -or (Truthy (G $er 'uri')) -or (Truthy (G $er 'command')) -or (Truthy (G $er 'url')))) { continue }
+                $er2 = New-Object System.Collections.Specialized.OrderedDictionary
+                foreach ($ek in @($er.get_Keys())) { $er2[[string]$ek] = $er[$ek] }
+                if (-not (Has $er2 'command')) { $er2['command'] = (G $er 'cmd') }
+                if (-not (Has $er2 'url')) { $er2['url'] = (G $er 'uri') }
+                if (-not (Has $er2 'env')) { $er2['env'] = (G $er 'envs') }
+                $es = NormalizeServer $en $er2 $client $source 'user'
+                if ($null -ne $es) { [void]$servers.Add($es) }
+            }
         }
         $exp = G $data 'experimental'
         if (IsD $exp) { AddServerMap $servers (G $exp 'modelContextProtocolServers') $client $source }
@@ -1795,24 +2514,163 @@ function AssessServer($server) {
     return [ordered]@{ score = [Math]::Min($score, 100); level = $level; risks = $risks }
 }
 
+function McpLikeEntry($v) {
+    # Bir sozluk MCP sunucu tanimina benziyor mu: command (metin/dizi) ya da tasima turu/headers ile birlikte http(s) url
+    if ((-not (IsD $v)) -or (Has $v 'extensions')) { return $false }
+    $c = G $v 'command'
+    if (($c -is [string]) -and ($c.Trim().Length -gt 0)) { return $true }
+    if (IsL $c) {
+        $cn = 0
+        $allStr = $true
+        foreach ($x in $c) { $cn++; if ($x -isnot [string]) { $allStr = $false } }
+        if (($cn -gt 0) -and $allStr) { return $true }
+    }
+    foreach ($k in @('url', 'serverUrl', 'httpUrl')) {
+        $u = G $v $k
+        if (($u -is [string]) -and (RxIs $u '(?i)^https?://')) {
+            $t = G $v 'type'
+            if (-not (Truthy $t)) { $t = G $v 'transport' }
+            if (-not (Truthy $t)) { $t = G $v 'transportType' }
+            if ((($t -is [string]) -and (InList $MCP_TRANSPORT_WORDS $t.ToLowerInvariant())) -or (IsD (G $v 'headers'))) { return $true }
+        }
+    }
+    return $false
+}
+function FindAmbiguousMcpKeys($data) {
+    # Standart MCP anahtarlari disinda kalan ama MCP sunucu tanimina benzeyen girdiler iceren ust anahtarlar
+    # (ornek: "mcp" yerine baska bir ada tasinmis blok). Bu girdiler sunucu olarak sayilmaz; yalnizca isaretlenir.
+    $out = (NewList)
+    if (-not (IsD $data)) { return ,$out }
+    foreach ($k in @($data.get_Keys())) {
+        $ks = [string]$k
+        if ((InList $MCP_STD_KEYS $ks) -or (InList $MCP_NOT_SERVER_KEYS $ks.ToLowerInvariant())) { continue }
+        $v = $data[$k]
+        $n = 0
+        if (IsD $v) {
+            foreach ($x in @($v.get_Values())) { if (McpLikeEntry $x) { $n++ } }
+            if ($n -eq 0) {
+                foreach ($sk in @('servers', 'mcpServers', 'mcp_servers')) {
+                    $sv = G $v $sk
+                    if (IsD $sv) { foreach ($x in @($sv.get_Values())) { if (McpLikeEntry $x) { $n++ } } }
+                    elseif (IsL $sv) { foreach ($x in $sv) { if (McpLikeEntry $x) { $n++ } } }
+                }
+            }
+        }
+        elseif (IsL $v) {
+            foreach ($x in $v) { if ((McpLikeEntry $x) -and ((Truthy (G $x 'name')) -or (Truthy (G $x 'id')))) { $n++ } }
+        }
+        if ($n -gt 0) { [void]$out.Add([ordered]@{ key = $ks; entries = $n }) }
+    }
+    return ,$out
+}
+function ExtractServersFromXml([string]$text, [string]$client, [string]$source) {
+    # JetBrains tarzi XML: bir elemanin dogrudan <option name=".." value=".."/> cocuklarindan sunucu cikarir.
+    # @(xml_gecerli, sunucular). DTD / ENTITY iceren belgeler okunmaz.
+    $servers = (NewList)
+    if (RxIs $text '(?i)<!(DOCTYPE|ENTITY)') { return @($false, $servers) }
+    $doc = $null
+    try {
+        $xs = New-Object System.Xml.XmlReaderSettings
+        $xs.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $xs.XmlResolver = $null
+        $clean = $text.TrimStart([char[]]@([char]0xFEFF, [char]32, [char]9, [char]13, [char]10))
+        $sr = New-Object System.IO.StringReader -ArgumentList $clean
+        $xr = [System.Xml.XmlReader]::Create($sr, $xs)
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $doc.Load($xr)
+        $xr.Close()
+    } catch { DropLastError; return @($false, $servers) }
+    foreach ($el in $doc.SelectNodes('//*')) {
+        $opts = New-Object System.Collections.Hashtable
+        $envd = New-Object System.Collections.Specialized.OrderedDictionary
+        $argList = (NewList)
+        foreach ($ch in $el.SelectNodes('./option')) {
+            if (-not $ch.HasAttribute('name')) { continue }
+            $nm = [string]$ch.GetAttribute('name')
+            $nml = $nm.ToLowerInvariant()
+            if ($ch.HasAttribute('value')) { $opts[$nm] = [string]$ch.GetAttribute('value') }
+            elseif (InList @('env', 'envs', 'environment', 'environmentvariables') $nml) {
+                foreach ($en in $ch.SelectNodes('.//entry')) { if ($en.HasAttribute('key')) { $envd[[string]$en.GetAttribute('key')] = [string]$en.GetAttribute('value') } }
+            }
+            elseif (InList @('args', 'arguments') $nml) {
+                foreach ($on in $ch.SelectNodes('.//option')) { if ($on.HasAttribute('value')) { [void]$argList.Add([string]$on.GetAttribute('value')) } }
+            }
+        }
+        $cmd = $null
+        foreach ($k in @('programPath', 'command', 'executable')) { if (Truthy (G $opts $k)) { $cmd = [string]$opts[$k]; break } }
+        $url = $null
+        foreach ($k in @('url', 'serverUrl')) { if (Truthy (G $opts $k)) { $url = [string]$opts[$k]; break } }
+        if ((-not $cmd) -and (-not $url)) { continue }
+        $raw = New-Object System.Collections.Specialized.OrderedDictionary
+        if ($cmd) { $raw['command'] = $cmd }
+        $av = $null
+        foreach ($k in @('arguments', 'args')) { if (Truthy (G $opts $k)) { $av = [string]$opts[$k]; break } }
+        if (($null -eq $av) -and ($argList.Count -gt 0)) { $av = $argList }
+        if ($null -ne $av) { $raw['args'] = $av }
+        if ($url) { $raw['url'] = $url }
+        if ((DCount $envd) -gt 0) { $raw['env'] = $envd }
+        if (Truthy (G $opts 'workingDirectory')) { $raw['cwd'] = [string]$opts['workingDirectory'] }
+        if (([string](G $opts 'enabled')).ToLowerInvariant() -ceq 'false') { $raw['enabled'] = $false }
+        $snm = G $opts 'name'
+        if (-not (Truthy $snm)) { $snm = 'unnamed' }
+        $sv = NormalizeServer $snm $raw $client $source 'user'
+        if ($null -ne $sv) { [void]$servers.Add($sv) }
+    }
+    return @($true, $servers)
+}
 function ParseConfigFile([string]$path, [string]$client, [string]$fmt) {
     # @(servers, file_record)
+    # file_record.parse_status: parsed | ambiguous (standart disi anahtarda MCP benzeri tanim) | unparsed (yapisal olarak okunamadi)
     $rec = [ordered]@{ path = $path; client = $client; format = $fmt; parsed = $false }
     $fp = FilePerms $path
     foreach ($k in @($fp.get_Keys())) { $rec[$k] = $fp[$k] }
     $servers = (NewList)
     $text = SafeRead $path
-    if ($null -eq $text) { $rec['error'] = 'okunamadi'; return @($servers, $rec) }
+    if ($null -eq $text) { $rec['error'] = 'okunamadi'; $rec['parse_status'] = 'unparsed'; $rec['servers_found'] = 0; return @($servers, $rec) }
+    $text = [string]$text
     $rec['sha256'] = FileSha256 $path
+    $clean = $text.TrimStart([char[]]@([char]0xFEFF, [char]32, [char]9, [char]13, [char]10))
+    $head = ''
+    if ($clean.Length -gt 0) { $head = $clean.Substring(0, 1) }
+    $eff = $fmt
+    # Bicimi bilinmeyen dosya: icerige gore JSON ya da XML olarak denenir
+    if ($fmt -ceq 'raw') { if (($head -ceq '{') -or ($head -ceq '[')) { $eff = 'json' } elseif ($head -ceq '<') { $eff = 'xml' } }
+    if (($head.Length -eq 0) -or (($eff -ceq 'yaml') -and (-not (YamlHasContent $text)))) {
+        # bos dosya: okunacak tanim yok; "okunamadi" sayilmaz
+        $rec['parsed'] = $true; $rec['parse_status'] = 'parsed'; $rec['servers_found'] = 0; $rec['note'] = 'bos dosya'; $rec['raw_text_findings'] = (NewList)
+        return @($servers, $rec)
+    }
     $data = $null
-    if (InList @('json', 'vscode', 'vscode-settings', 'claude-code', 'opencode', 'continue', 'zed', 'mcpb') $fmt) { $data = ParseJson $text }
-    elseif ($fmt -eq 'codex') { $data = ParseToml $text }
-    elseif ($fmt -eq 'yaml') { $rec['note'] = 'PyYAML yok veya parse edilemedi; ham metin secret taramasi yapildi' }
-    elseif ($fmt -eq 'raw') { $rec['note'] = 'Yapisal parse yok; ham metin secret taramasi yapildi' }
+    $amb = (NewList)
+    if (InList @('json', 'vscode', 'vscode-settings', 'claude-code', 'opencode', 'continue', 'zed', 'mcpb') $eff) { $data = ParseJson $text }
+    elseif ($eff -ceq 'codex') { $data = ParseToml $text }
+    elseif ($eff -ceq 'yaml') {
+        try { $data = ParseYamlMin $text } catch { DropLastError; $data = $null }
+        if ($null -eq $data) { $rec['note'] = 'YAML ayristirilamadi; ham metin secret taramasi yapildi' }
+    }
+    elseif ($eff -ceq 'xml') {
+        $xres = ExtractServersFromXml $text $client $path
+        $rec['parsed'] = [bool]$xres[0]
+        $servers = $xres[1]
+        if ($rec['parsed'] -and ($servers.Count -eq 0)) {
+            $hn = (RxAll $text $RX['XML_SERVER_HINT']).Count
+            if ($hn -gt 0) { [void]$amb.Add([ordered]@{ key = '(xml)'; entries = $hn }) }
+        }
+        if (-not $rec['parsed']) { $rec['note'] = 'XML ayristirilamadi; ham metin secret taramasi yapildi' }
+    }
+    else { $rec['note'] = 'Yapisal parse yok; ham metin secret taramasi yapildi' }
+    # ust duzeyi sozluk/dizi olmayan icerik konfig degildir -> okunamadi
+    if (($null -ne $data) -and (-not (IsD $data)) -and (-not (IsL $data))) { $data = $null }
     if ($null -ne $data) {
         $rec['parsed'] = $true
-        $servers = ExtractServers $data $client $path $fmt
+        $servers = ExtractServers $data $client $path $eff
+        if ($eff -cne 'mcpb') { $amb = FindAmbiguousMcpKeys $data }
     }
+    $rec['servers_found'] = $servers.Count
+    if (-not $rec['parsed']) { $rec['parse_status'] = 'unparsed' }
+    elseif ($amb.Count -gt 0) { $rec['parse_status'] = 'ambiguous'; $rec['ambiguous_keys'] = $amb }
+    else { $rec['parse_status'] = 'parsed' }
     $rec['raw_text_findings'] = ScanTextForSecrets $text
     return @($servers, $rec)
 }
@@ -1839,6 +2697,7 @@ function FindMcpProcesses($servers) {
             $h = [ordered]@{}
             foreach ($k in @($p.get_Keys())) { $h[$k] = $p[$k] }
             $h['matched_config_servers'] = $matched
+            $h['server_like'] = (($matched.Count -gt 0) -or (RxIs $cmd $RX['MCP_SERVER_PROC']))
             $h['cmdline'] = Cut (RedactCmdline $cmd) 500
             $sf = ScanTextForSecrets $cmd
             foreach ($m in (RxAll $cmd '(?i)(--?[a-z_\-]*(token|key|secret|pass|auth)[a-z_\-]*)[= ]([^\s]+)')) {
@@ -2075,6 +2934,21 @@ function McpScanProjects([string]$h) {
     }
     return ,$found
 }
+function ServerIdentity($s) {
+    # Ayni sunucunun farkli konfig dosyalarindaki kopyalarini tek saymak icin kimlik: ad + (url ya da komut + argumanlar).
+    # Rapora yazilan (maskelenmis) degerlerden hesaplanir; rapordan yeniden uretilebilir.
+    $tgt = ''
+    $u = G $s 'url'
+    if (Truthy $u) { $tgt = (PyS $u).Trim() }
+    if ($tgt.Length -eq 0) {
+        $pl = (NewList)
+        $c0 = G $s 'command'
+        if (Truthy $c0) { [void]$pl.Add((PyS $c0)) } else { [void]$pl.Add('') }
+        foreach ($a0 in (GLst $s 'args')) { [void]$pl.Add((PyS $a0)) }
+        $tgt = ($pl -join ' ').Trim()
+    }
+    return ((PyS (G $s 'name')).Trim().ToLowerInvariant() + '|' + $tgt)
+}
 function CountBy($items, [string]$key) {
     $o = [ordered]@{}
     foreach ($i in $items) {
@@ -2137,27 +3011,43 @@ function RunMcp($userHomes) {
             $s['capabilities'] = EnumerateServer $s $Timeout
         }
     }
+    # Ozet (her sayi rapordaki kayitlardan yeniden hesaplanabilir)
     $byLevel = [ordered]@{}
     $totalSecrets = 0; $enabled = 0; $remote = 0
+    $secretFiles = New-Object 'System.Collections.Generic.HashSet[string]'
+    $idents = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($s in $servers) {
         $s['assessment'] = AssessServer $s
         [void](SanitizeServer $s)
-        $lv = [string]$s['assessment']['level']
+        $lv = [string](G (G $s 'assessment') 'level')
+        if ($lv.Length -eq 0) { $lv = 'unknown' }
         if ($byLevel.Contains($lv)) { $byLevel[$lv] = [int]$byLevel[$lv] + 1 } else { $byLevel[$lv] = 1 }
-        foreach ($sf in $s['secret_findings']) { if ([string]$sf['severity'] -eq 'high') { $totalSecrets++ } }
+        $hasHigh = $false
+        foreach ($sf in $s['secret_findings']) { if ([string]$sf['severity'] -eq 'high') { $totalSecrets++; $hasHigh = $true } }
+        if ($hasHigh) { [void]$secretFiles.Add([string]$s['source_file']) }
+        [void]$idents.Add((ServerIdentity $s))
         if (-not (Truthy $s['disabled'])) { $enabled++ }
         if ((Truthy $s['url']) -and (-not (RxIs (PyS $s['url']) $RX['LOCAL_HOST']))) { $remote++ }
     }
-    $rawSecrets = 0; $wr = 0
+    $rawSecrets = 0; $wr = 0; $wrSec = 0; $unp = 0; $ambN = 0
     foreach ($c in $configFiles) {
-        if (Has $c 'raw_text_findings') { $rawSecrets += $c['raw_text_findings'].Count }
-        if (Truthy (G $c 'world_readable')) { $wr++ }
+        $rtf = 0
+        if (Has $c 'raw_text_findings') { $rtf = [int]$c['raw_text_findings'].Count; $rawSecrets += $rtf }
+        $hs = (($rtf -gt 0) -or $secretFiles.Contains([string]$c['path']))
+        $c['has_secrets'] = [bool]$hs
+        if (Truthy (G $c 'world_readable')) { $wr++; if ($hs) { $wrSec++ } }
+        $pst = [string](G $c 'parse_status')
+        if ($pst -ceq 'unparsed') { $unp++ } elseif ($pst -ceq 'ambiguous') { $ambN++ }
     }
+    $slCount = 0
+    foreach ($p in $procs) { if (Truthy (G $p 'server_like')) { $slCount++ } }
     $summary = [ordered]@{
-        config_files = $configFiles.Count; servers_total = $servers.Count; servers_enabled = $enabled
+        config_files = $configFiles.Count; config_files_unparsed = $unp; config_files_ambiguous = $ambN
+        servers_total = $servers.Count; servers_unique = $idents.Count; servers_enabled = $enabled
         servers_by_transport = (CountBy $servers 'transport'); servers_by_client = (CountBy $servers 'client'); servers_by_risk = $byLevel
         literal_secrets_high = $totalSecrets; raw_text_secret_hits = $rawSecrets; remote_servers = $remote
-        mcp_processes_running = $procs.Count; mcp_ports = $portsOut.Count; world_readable_configs = $wr
+        mcp_processes_running = $procs.Count; mcp_server_like_processes = $slCount; mcp_ports = $portsOut.Count
+        world_readable_configs = $wr; world_readable_configs_with_secrets = $wrSec
         duration_sec = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 2)
     }
     return [ordered]@{ config_files = $configFiles; servers = $servers; processes = $procs; listening_ports = $portsOut; summary = $summary }
@@ -2730,6 +3620,25 @@ function RawDbRegexHits([string]$db, [string]$pattern, [int]$limit = 50) {
     ChunkClose $r
     return ,$out
 }
+function DbRegexHits([string]$db, [string]$pattern, [int]$limit = 50) {
+    # VS Code state.vscdb (ItemTable anahtar/deger): once sayfa okuyucu (gercek anahtar adlariyla, Python ile ayni);
+    # dosya o yolla okunamazsa ham metin taramasina donulur
+    $kv = $null
+    try { $kv = SqKeyValues $db 'ItemTable' } catch { $kv = $null }
+    if ($null -eq $kv) { return ,(RawDbRegexHits $db $pattern $limit) }
+    $out = (NewList)
+    foreach ($row in $kv) {
+        $v = [string]$row[1]
+        foreach ($m in (RxAll $v $pattern)) {
+            $s0 = [Math]::Max(0, $m.Index - 40)
+            $e0 = [Math]::Min($v.Length, $m.Index + $m.Length + 40)
+            [void]$out.Add([ordered]@{ key = [string]$row[0]; snippet = $v.Substring($s0, $e0 - $s0).Replace("`n", ' ') })
+            if ($out.Count -ge $limit) { break }
+        }
+        if ($out.Count -ge $limit) { break }
+    }
+    return ,$out
+}
 function AnalyzeVscodeFamily([string]$user, [string]$h, $corp, $allowHosts) {
     # VS Code / Cursor / Windsurf / Kiro / Trae: settings.json icindeki agent ayarlari + state.vscdb icindeki auto-approve
     $recs = (NewList)
@@ -2776,7 +3685,7 @@ function AnalyzeVscodeFamily([string]$user, [string]$h, $corp, $allowHosts) {
         # state.vscdb: Cline / Roo / Kilo / Copilot auto approval durumlari
         $db = JP $udir 'globalStorage/state.vscdb'
         if (IsFile $db) {
-            $hits = RawDbRegexHits $db $RX['AUTO']
+            $hits = DbRegexHits $db $RX['AUTO']
             $rec['auto_approve_hits'] = $hits
             foreach ($hti in $hits) { AddF 'AGENT_AUTO_APPROVE' (PF '{0}: ...{1}...' (Cut $hti['key'] 60) (Cut $hti['snippet'] 160)) $user $db $ide }
         }
@@ -3524,8 +4433,12 @@ function CopyCounts($c) {
     foreach ($k in @($c.get_Keys())) { $o[$k] = $c[$k] }
     return $o
 }
-function CollectData($userHomes) {
+function CollectData($userHomes, [bool]$ocActive = $false) {
+    # $ocActive: opencode bolumu de calisacaksa OpenCode veri dizini PII icin burada taranmaz; o bolum ayni dosyalari
+    # (ve opencode.db'yi) tarar. Boylece ayni icerik iki kez sayilmaz ve iki ayri PII bulgusu uretilmez.
     $out = [ordered]@{ locations = (NewList); pii = $null }
+    $ocData = (NewList)
+    if ($ocActive) { foreach ($uh0 in $userHomes) { $od0 = OcDirs ([string]$uh0[1]); [void]$ocData.Add([string]$od0['data']) } }
     $storage = $APP_STORAGE_LINUX
     if ($script:IsWin) { $storage = $APP_STORAGE_WIN }
     $all = (NewList)
@@ -3555,6 +4468,9 @@ function CollectData($userHomes) {
         $perUser = [ordered]@{}
         foreach ($rec in $out['locations']) {
             if (InList @('Recall', 'Claude Code file history', 'Continue index', 'Cursor state', 'Windsurf state', 'Claude Desktop local storage') $rec['name']) { continue }
+            $skipOc = $false
+            foreach ($od1 in $ocData) { if (UnderPath ([string]$rec['path']) ([string]$od1)) { $skipOc = $true; break } }
+            if ($skipOc) { $rec['pii_scanned_by'] = 'opencode'; continue }
             $c0 = CopyCounts $counts
             PiiScanPath ([string]$rec['path']) 20971520 $counts $samples $budget
             $delta = [ordered]@{}
@@ -4074,8 +4990,9 @@ function OcLoadConfigFiles([string]$d) {
 }
 function OcMaskShare([string]$u) { return (Rx '(/(?:s|share)/)([\w-]{0,4})[\w-]*').Replace($u, '$1$2****') }
 function OcRawDbScan([string]$db, [bool]$pii, $counts, $samples, $budget, $shares, $dirs) {
-    # opencode.db (V2): sqlite surucusu olmadan ham metin taramasi (ana dosya + varsa -wal). Tablo/satir sayisi verilmez;
-    # oturum sayisi 'ses_' kimliklerinden tahmin edilir. Paylasim baglantilari ve dizinler $shares / $dirs kumelerine eklenir.
+    # opencode.db (V2): tablo/satir sayilari salt-okunur sayfa okuyucusuyla (SqTableCounts; Python'daki COUNT(*) ile ayni anlam),
+    # icerik (paylasim baglantisi, dizin, PII) ham metin taramasiyla (ana dosya + varsa -wal) elde edilir.
+    # Sayfa okuyucu basarisiz olursa scan = 'raw' kalir ve oturum sayisi 'ses_' kimliklerinden tahmin edilir.
     $rec = [ordered]@{ path = $db; size = (Human (New-Object System.IO.FileInfo($db)).Length); tables = [ordered]@{}; share_urls = (NewList); directories = (NewList); scan = 'raw'; session_ids_estimated = 0 }
     $ids = New-Object 'System.Collections.Generic.HashSet[string]'
     $myShares = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -4104,6 +5021,9 @@ function OcRawDbScan([string]$db, [bool]$pii, $counts, $samples, $budget, $share
     $rec['share_urls'] = UniqueSorted $masked
     $rec['directories'] = Take (SortedL $myDirs) 100
     $rec['session_ids_estimated'] = $ids.Count
+    $tb = $null
+    try { $tb = SqTableCounts $db 60 } catch { $tb = $null }
+    if ($tb -is [System.Collections.IDictionary]) { $rec['tables'] = $tb; $rec['scan'] = 'pages+raw' }
     return $rec
 }
 function MergeStats([string]$path, $st) {
@@ -4153,7 +5073,20 @@ function OcScanData([string]$user, $d) {
     $dbBytes = [int64]0
     if (IsFile $db) {
         $rec['db'] = OcRawDbScan $db ([bool]$PiiScan) $counts $samples $budget $shares $dirs
-        $rec['sessions'] = $rec['sessions'] + [int]$rec['db']['session_ids_estimated']
+        $dbSess = 0
+        $dbEst = $true
+        if ([string]$rec['db']['scan'] -ceq 'pages+raw') {
+            # Python ile ayni: adi session / sessions olan tablolarin satir sayisi
+            $dbEst = $false
+            $dbTabs = $rec['db']['tables']
+            foreach ($tn in @($dbTabs.get_Keys())) {
+                $tv = $dbTabs[$tn]
+                if ((RxIs ([string]$tn) '(?i)^sessions?$') -and (($tv -is [int]) -or ($tv -is [int64]))) { $dbSess += [int]$tv }
+            }
+        }
+        else { $dbSess = [int]$rec['db']['session_ids_estimated'] }
+        $rec['db']['sessions_estimated'] = $dbEst
+        $rec['sessions'] = $rec['sessions'] + $dbSess
         $fi = New-Object System.IO.FileInfo($db)
         $dbBytes = $fi.Length
         if ($fi.LastWriteTime -gt $newest) { $newest = $fi.LastWriteTime }
@@ -5050,30 +5983,44 @@ function ExportSkillsBaseline($report, [string]$path) {
 # Ana akis, skor, ciktilar
 # =========================================================================== #
 function PostureScore($findings) {
-    $score = 100.0
+    # Python posture_score ile ayni formul: 100'den, her bulgu icin onem agirligi / (1 + 0.5 * ayni kimligin onceki tekrar sayisi)
+    # dusulur; sonuc tam sayiya yuvarlanir ve 0..100 araligina alinir. Skor hesaplanamazsa skor ve not birlikte $null doner.
     $bySev = [ordered]@{}
-    $seen = @{}
+    $seen = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    [double]$total = 100.0
     foreach ($f in $findings) {
-        $sv = [string]$f['severity']
+        $sv = [string](G $f 'severity')
         if ($bySev.Contains($sv)) { $bySev[$sv] = [int]$bySev[$sv] + 1 } else { $bySev[$sv] = 1 }
-        # ayni id tekrarlarinda azalan agirlik
-        $n = 0
-        if ($seen.ContainsKey([string]$f['id'])) { $n = [int]$seen[[string]$f['id']] }
-        $seen[[string]$f['id']] = $n + 1
-        $score -= ([double]$SEV_WEIGHT[$sv]) / (1 + $n * 0.5)
+        $fid = [string](G $f 'id')
+        [int]$rep = 0
+        if ($seen.ContainsKey($fid)) { $rep = [int]$seen[$fid] }
+        $seen[$fid] = $rep + 1
+        [double]$w = 0.0
+        if ($SEV_WEIGHT.ContainsKey($sv)) { $w = [double]$SEV_WEIGHT[$sv] }
+        $total = $total - ($w / (1.0 + (0.5 * [double]$rep)))
     }
-    $s = [int][Math]::Max(0, [Math]::Round($score, [System.MidpointRounding]::ToEven))
-    $grade = 'F'
-    if ($s -ge 90) { $grade = 'A' } elseif ($s -ge 75) { $grade = 'B' } elseif ($s -ge 55) { $grade = 'C' } elseif ($s -ge 35) { $grade = 'D' }
-    return [ordered]@{ score = $s; grade = $grade; by_severity = $bySev }
+    $scoreOut = $null
+    $gradeOut = $null
+    try {
+        # tek argumanli Round(double): yarim degerleri cifte yuvarlar (Python round() ile ayni)
+        [double]$rounded = [System.Math]::Round([double]$total)
+        if ($rounded -lt 0.0) { $rounded = 0.0 }
+        if ($rounded -gt 100.0) { $rounded = 100.0 }
+        [int]$si = [int]$rounded
+        $gradeOut = 'F'
+        if ($si -ge 90) { $gradeOut = 'A' } elseif ($si -ge 75) { $gradeOut = 'B' } elseif ($si -ge 55) { $gradeOut = 'C' } elseif ($si -ge 35) { $gradeOut = 'D' }
+        $scoreOut = $si
+    } catch { $scoreOut = $null; $gradeOut = $null }
+    return [ordered]@{ score = $scoreOut; grade = $gradeOut; by_severity = $bySev }
 }
 function CountOf($sec, [string]$name, [string]$key) {
     $v = G (G $sec $name) $key
     if (IsL $v) { return (AsL $v).Count }
     return 0
 }
-function BugLikeErrors([int]$from) {
-    # $Error icinden betik hatasi gibi gorunenler (dosya bulunamadi / erisim reddi gibi beklenen hatalar sayilmaz)
+function BugLikeErrors([int]$from, [bool]$everything = $false) {
+    # $Error icinden betik hatasi gibi gorunenler (dosya bulunamadi / erisim reddi gibi beklenen hatalar sayilmaz).
+    # $everything: suzmeden butun kayitlar (-DebugLog)
     $o = (NewList)
     $rxBug = 'InvokeMethodOnNull|MethodNotFound|PropertyNotFound|PropertyAssignment|CommandNotFound|NullArray|InvalidCast|MethodCountCouldNotFindBest|ParameterBinding|ArgumentTransformation|CannotIndex|BadOperatorArgument|ParameterArgumentValidation|MethodArgumentConversion|PositionalParameterNotFound|NamedParameterNotFound|OperatorRequires|ArrayAssignmentFailed|MethodArgumentCount|CannotConvert|BadExpression|TypeNotFound|FormatError|FormatException|IndexOutOfRange|ArgumentOutOfRange|ArgumentNull|ArgumentException|NullReference|InvalidOperationException|KeyNotFound|NotSupportedException'
     $n = $global:Error.Count - $from
@@ -5081,7 +6028,12 @@ function BugLikeErrors([int]$from) {
         $e = $global:Error[$i]
         if ($e -isnot [System.Management.Automation.ErrorRecord]) { continue }
         $fq = [string]$e.FullyQualifiedErrorId
-        if (-not (RxIs $fq $rxBug)) { continue }
+        if (-not $everything) {
+            # Get-Command ile yapilan "arac kurulu mu" sorgusunda komutun bulunamamasi beklenen bir sonuctur, betik hatasi degildir.
+            # (Tanimsiz bir fonksiyon cagrisi bu son eki tasimaz ve kayda girmeye devam eder.)
+            if ($fq.StartsWith('CommandNotFoundException,Microsoft.PowerShell.Commands.GetCommandCommand', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not (RxIs $fq $rxBug)) { continue }
+        }
         $ln = 0; $src = ''
         if ($null -ne $e.InvocationInfo) { $ln = [int]$e.InvocationInfo.ScriptLineNumber; $src = ([string]$e.InvocationInfo.Line).Trim() }
         [void]$o.Add(('satir {0} [{1}] {2} :: {3}' -f $ln, $fq, (Cut (RedactText ([string]$e.Exception.Message)) 200), (Cut $src 200)))
@@ -5145,7 +6097,7 @@ function RunInventory {
     if (InList $secs 'credentials') { Log '[*] credentials...'; $sec['credentials'] = CollectCredentials $userHomes }
     if (InList $secs 'runtimes') { Log '[*] runtimes...'; $sec['runtimes'] = CollectRuntimes $userHomes }
     if (InList $secs 'os') { Log '[*] os...'; $sec['os'] = CollectOs }
-    if (InList $secs 'data') { Log '[*] data...'; $sec['data'] = CollectData $userHomes }
+    if (InList $secs 'data') { Log '[*] data...'; $sec['data'] = CollectData $userHomes ([bool](InList $secs 'opencode')) }
     $mcpIndex = @{}
     if (InList $secs 'mcp') {
         Log '[*] mcp...'
@@ -5153,6 +6105,35 @@ function RunInventory {
         if (IsD $mcpRep) {
             $sec['mcp'] = $mcpRep
             foreach ($s in $mcpRep['servers']) { AddMcpF $s; $mcpIndex[(PathKey ([string]$s['source_file'])) + '|' + [string]$s['name']] = $s }
+            foreach ($cf in $mcpRep['config_files']) {
+                $compC = 'mcp-config:' + (PyS (G $cf 'client'))
+                $cfUser = [string](G $cf 'user')
+                $cfPath = [string](G $cf 'path')
+                $pst = [string](G $cf 'parse_status')
+                if ($pst -ceq 'ambiguous') {
+                    $al = (NewList)
+                    foreach ($ak in (GLst $cf 'ambiguous_keys')) { [void]$al.Add((PF '{0} ({1} girdi)' (G $ak 'key') (G $ak 'entries'))) }
+                    AddF 'MCP_CONFIG_AMBIGUOUS' (PF '{0}: {1}' (G $cf 'client') ($al -join ', ')) $cfUser $cfPath $compC
+                }
+                elseif ($pst -ceq 'unparsed') {
+                    $why = G $cf 'error'
+                    if (-not (Truthy $why)) { $why = G $cf 'note' }
+                    if (-not (Truthy $why)) { $why = '' }
+                    AddF 'MCP_CONFIG_UNPARSED' (PF '{0}: bicim={1} {2}' (G $cf 'client') (G $cf 'format') $why) $cfUser $cfPath $compC
+                }
+                if ((Truthy (G $cf 'world_readable')) -and (Truthy (G $cf 'has_secrets'))) {
+                    AddF 'CRED_FILE_WORLD_READABLE' ('MCP konfig (gomulu credential) ' + (WorldAclNote $cf)) $cfUser $cfPath $compC
+                }
+            }
+            $slProcs = (NewList)
+            foreach ($mp in $mcpRep['processes']) { if (Truthy (G $mp 'server_like')) { [void]$slProcs.Add($mp) } }
+            if (($slProcs.Count -gt 0) -and ($mcpRep['servers'].Count -eq 0)) {
+                $pv = (NewList)
+                foreach ($mp in (Take $slProcs 4)) { [void]$pv.Add((Cut ([string](G $mp 'cmdline')) 90)) }
+                $nSl = [int]$slProcs.Count
+                $nCfg = [int]$mcpRep['config_files'].Count
+                AddF 'MCP_PROCESS_NO_CONFIG' (PF '{0} proses, 0 sunucu tanimi ({1} konfig dosyasi): {2}' $nSl $nCfg ($pv -join '; ')) '' '' 'mcp'
+            }
             Log (PF '    mcp: {0} sunucu, risk={1}' $mcpRep['summary']['servers_total'] $mcpRep['summary']['servers_by_risk'])
         } else { $sec['mcp'] = [ordered]@{ error = 'mcp bolumu calistirilamadi' } }
     }
@@ -5189,7 +6170,7 @@ function RunInventory {
     $report['findings'] = $findings
     $report['sections'] = RedactReport $sec
     $sec = $report['sections']
-    $ps = PostureScore $findings
+    $posture = PostureScore $findings
     $comp = [ordered]@{}
     $top = (NewList)
     foreach ($f in $findings) {
@@ -5198,19 +6179,43 @@ function RunInventory {
         if ($f['severity'] -ne 'info') { $comp[$asi] = [int]$comp[$asi] + 1 }
         if ((InList @('critical', 'high') $f['severity']) -and ($top.Count -lt 15)) { [void]$top.Add([ordered]@{ id = $f['id']; severity = $f['severity']; component = $f['component']; evidence = (Cut $f['evidence'] 120) }) }
     }
-    $mcpTotal = G (G (G $sec 'mcp') 'summary') 'servers_total'
+    $mcpSum = G (G $sec 'mcp') 'summary'
+    $mcpTotal = G $mcpSum 'servers_total'
     if ($null -eq $mcpTotal) { $mcpTotal = 0 }
+    $mcpUniq = G $mcpSum 'servers_unique'
+    if ($null -eq $mcpUniq) { $mcpUniq = 0 }
+    $mcpUnp = G $mcpSum 'config_files_unparsed'
+    if ($null -eq $mcpUnp) { $mcpUnp = 0 }
+    $mcpAmb = G $mcpSum 'config_files_ambiguous'
+    if ($null -eq $mcpAmb) { $mcpAmb = 0 }
+    # PII sayaclari: data bolumu + opencode bolumu (kaynaklar ortusmez; bkz. CollectData $ocActive). Tarama yapilmadiysa $null
+    $piiTotal = $null
+    $piiSrc = (NewList)
+    [void]$piiSrc.Add((G (G $sec 'data') 'pii'))
+    foreach ($ou in (GLst (G $sec 'opencode') 'users')) { [void]$piiSrc.Add((G (G $ou 'data') 'pii')) }
+    foreach ($src in $piiSrc) {
+        $cn = G $src 'counts'
+        if (-not (IsD $cn)) { continue }
+        if ($null -eq $piiTotal) { $piiTotal = [ordered]@{} }
+        foreach ($pk in @($cn.get_Keys())) {
+            $cv = $cn[$pk]
+            if (($cv -isnot [int]) -and ($cv -isnot [int64])) { continue }
+            $pks = [string]$pk
+            if ($piiTotal.Contains($pks)) { $piiTotal[$pks] = [int]$piiTotal[$pks] + [int]$cv } else { $piiTotal[$pks] = [int]$cv }
+        }
+    }
     $ocSum = $null
     if (Truthy (G (G $sec 'opencode') 'present')) { $ocSum = G (G $sec 'opencode') 'summary' }
     $skSum = G (G $sec 'skills') 'summary'
     if (-not (Truthy $skSum)) { $skSum = $null }
     $report['summary'] = [ordered]@{
-        posture_score = $ps['score']; grade = $ps['grade']; findings_by_severity = $ps['by_severity']; findings_total = $findings.Count
+        posture_score = $posture['score']; grade = $posture['grade']; findings_by_severity = $posture['by_severity']; findings_total = $findings.Count
         findings_by_owasp_agentic = $comp; top_findings = $top
         ai_tools_installed = ((CountOf $sec 'tools' 'cli') + (CountOf $sec 'tools' 'desktop_apps') + (CountOf $sec 'tools' 'ide_extensions'))
         browser_ai_extensions = ((CountOf $sec 'browser' 'extensions') + (CountOf $sec 'browser' 'firefox_addons'))
-        agents_configured = (CountOf $sec 'agents' 'agents'); mcp_servers = $mcpTotal; local_runtimes = (CountOf $sec 'runtimes' 'runtimes')
-        transcript_locations = (CountOf $sec 'data' 'locations'); pii_counts = (G (G (G $sec 'data') 'pii') 'counts'); opencode = $ocSum; skills = $skSum
+        agents_configured = (CountOf $sec 'agents' 'agents'); mcp_servers = $mcpTotal; mcp_servers_unique = $mcpUniq
+        mcp_configs_unparsed = $mcpUnp; mcp_configs_ambiguous = $mcpAmb; local_runtimes = (CountOf $sec 'runtimes' 'runtimes')
+        transcript_locations = (CountOf $sec 'data' 'locations'); pii_counts = $piiTotal; opencode = $ocSum; skills = $skSum
         duration_sec = [Math]::Round(((Get-Date) - $script:T0).TotalSeconds, 1)
     }
     $bugs = BugLikeErrors $errMark
@@ -5301,6 +6306,17 @@ function WriteOutputs($report) {
         $tg = G $s 'url'
         if (-not (Truthy $tg)) { $tg = G $s 'command' }
         CsvRow $sb @($hn, 'mcp-server', $s['name'], '', (G $s 'user'), $s['source_file'], (PF '{0} {1} risk={2}' $s['client'] $tg $s['assessment']['level']))
+    }
+    foreach ($cf in (GLst (G $sec 'mcp') 'config_files')) {
+        $pst = [string](G $cf 'parse_status')
+        if (($pst -cne 'unparsed') -and ($pst -cne 'ambiguous')) { continue }
+        $dur = 'belirsiz'
+        if ($pst -ceq 'unparsed') { $dur = 'parse_edilemedi' }
+        $det = PF 'durum={0} bicim={1} sunucu={2}' $dur (G $cf 'format') (G $cf 'servers_found')
+        $akl = (NewList)
+        foreach ($ak in (GLst $cf 'ambiguous_keys')) { [void]$akl.Add((PyS (G $ak 'key'))) }
+        if ($akl.Count -gt 0) { $det = $det + ' anahtar=' + ($akl -join ',') }
+        CsvRow $sb @($hn, 'mcp-config', (G $cf 'client'), '', (G $cf 'user'), (G $cf 'path'), $det)
     }
     $ocs = G $sec 'opencode'
     foreach ($i in (GLst $ocs 'installs')) {
@@ -5440,6 +6456,15 @@ if ($bugs.Count -gt 0) {
         WriteText ($basePath + '_errors.log') (($bugs -join "`n") + "`n")
         Log ('[!] Ayrinti: ' + $basePath + '_errors.log')
     } else { foreach ($b in (Take $bugs 20)) { Log ('    ' + [string]$b) } }
+}
+if ($DebugLog) {
+    # Suzulmemis butun hata kayitlari (beklenen "bulunamadi" / "erisim reddi" sonuclari dahil); sorun ayiklama icindir
+    $dbg = BugLikeErrors 0 $true
+    if ($basePath) {
+        WriteText ($basePath + '_debug.log') ((PF 'kayit sayisi: {0}' $dbg.Count) + "`n" + ($dbg -join "`n") + "`n")
+        Log ('[*] Ayrintili hata kaydi: ' + $basePath + '_debug.log')
+    }
+    else { Log (PF '[*] Ayrintili hata kaydi: {0} kayit (dosya yazilmadi)' $dbg.Count) }
 }
 if ($ExportSkillsBaseline) {
     try { ExportSkillsBaseline $report $ExportSkillsBaseline; Log ('[*] Skill baseline yazildi: ' + $ExportSkillsBaseline) }
